@@ -1,715 +1,986 @@
+"""Main orchestration controller for RainBot SSE events and browser collection."""
+from __future__ import annotations
+
 import asyncio
-import os
-import time
-import random
+import logging
 from pathlib import Path
-from raincollector.utils.plogging import Plogging
+import random
+import subprocess
+import time
+from typing import List, Optional, Tuple
+
+import pyautogui
+
+from raincollector.api.sse_client import RainEvent, RainSSEClient
+from raincollector.config import AppConfig, ConfigManager, get_chance
+from raincollector.humanizer.humanized_move import Speed, human_moveTo
 from raincollector.models.account import AccountWindow
-from raincollector.websocket import rain_api_client
-from raincollector.utils.vision import DetectionModel
-from raincollector.humanizer.humanized_move import human_moveTo, Speed
-from raincollector.humanizer import load_stats, predict_remaining_from_stats
-from raincollector.platform import get_launcher
-from datetime import datetime
+from raincollector.platform import Launcher, get_launcher
+from raincollector.storage.history import HistoryStorage
+from raincollector.utils.utils import rand_float, random_sleep
+from raincollector.utils.vision import DetectionMap, DetectionModel
 
-# URL для переключения на bandit.camp при рейне (без behavior контроллера)
-BANDIT_CAMP_URL = "https://bandit.camp/"
+logger = logging.getLogger("raincollector.controller")
 
-# Словарь шансов сбора рейна в зависимости от времени суток и количества скрапа
-# Формат: "начало-конец": {минимальный_скрап: шанс_сбора}
-chance_to_collect_rains = {
-    "0:00-6:00": {  # Ночь
-        20: 0.1,
-        50: 0.2,
-        100: 0.3,
-        200: 0.4,
-        400: 0.5,
-        600: 0.7,
-        1000: 1.0
-    },
-    "6:00-12:00": {  # Утро
-        20: 0.25,
-        50: 0.3,
-        100: 0.4,
-        200: 0.45,
-        400: 0.6,
-        600: 0.8,
-        1000: 1.0
-    },
-    "12:00-18:00": {  # День
-        20: 0.6,
-        50: 0.75,
-        100: 0.85,
-        200: 0.9,
-        400: 0.98,
-        600: 0.99,
-        1000: 1.0
-    },
-    "18:00-24:00": {  # Вечер
-        20: 0.7,
-        50: 0.75,
-        100: 0.91,
-        200: 0.98,
-        400: 0.99,
-        600: 1.0,
-        1000: 1.0
-    }
-}
-
-
-def get_chance(scrap: float, current_time: datetime = None) -> float:
-    """
-    Возвращает шанс сбора рейна на основе количества скрапа и текущего времени
-    
-    Args:
-        scrap: Количество скрапа в рейне
-        current_time: Текущее время (если None - берется текущее время системы)
-        
-    Returns:
-        Шанс сбора рейна (от 0.0 до 1.0)
-        
-    Example:
-        >>> # Если сейчас 8:45 и скрап = 500
-        >>> chance = get_chance(scrap=500)
-        >>> # chance = 0.93 (из интервала "6:00-12:00")
-    """
-    if current_time is None:
-        current_time = datetime.now()
-    
-    current_hour = current_time.hour
-    current_minute = current_time.minute
-    current_total_minutes = current_hour * 60 + current_minute
-    
-    # Находим подходящий временной интервал
-    matching_interval = None
-    for time_range, scrap_chances in chance_to_collect_rains.items():
-        start_str, end_str = time_range.split('-')
-        
-        # Парсим начало интервала
-        start_parts = start_str.split(':')
-        start_hour = int(start_parts[0])
-        start_minute = int(start_parts[1]) if len(start_parts) > 1 else 0
-        start_total_minutes = start_hour * 60 + start_minute
-        
-        # Парсим конец интервала
-        end_parts = end_str.split(':')
-        end_hour = int(end_parts[0])
-        end_minute = int(end_parts[1]) if len(end_parts) > 1 else 0
-        end_total_minutes = end_hour * 60 + end_minute
-        
-        # Обрабатываем случай когда интервал переходит через полночь (например, 18:00-24:00)
-        if end_hour == 0 or end_hour == 24:
-            end_total_minutes = 24 * 60  # конец дня
-        
-        # Проверяем попадание в интервал
-        if start_total_minutes <= current_total_minutes < end_total_minutes:
-            matching_interval = scrap_chances
-            break
-    
-    # Если интервал не найден - возвращаем минимальный шанс
-    if matching_interval is None:
-        return 0.0
-    
-    # Находим подходящий порог скрапа
-    # Сортируем пороги по возрастанию и ищем максимальный, который <= scrap
-    sorted_thresholds = sorted(matching_interval.items())
-    
-    # Если скрап меньше самого низкого порога - возвращаем 0
-    if scrap < sorted_thresholds[0][0]:
-        return 0.0
-    
-    # Ищем подходящий шанс (берем последний порог, который <= scrap)
-    chance = 0.0
-    for threshold, threshold_chance in sorted_thresholds:
-        if scrap >= threshold:
-            chance = threshold_chance
-        else:
-            break
-    
-    return chance
 
 class RainController:
-    def __init__(self, logger: Plogging, yolo_model: DetectionModel, paired_accounts: list[AccountWindow], rain_api: rain_api_client):
-        self.plogging = logger
+    """Coordinates rain event triggers, chance checks, delays, browser lifecycle, and retries."""
+
+    def __init__(
+        self,
+        config_manager: ConfigManager,
+        yolo_model: DetectionModel,
+        paired_accounts: List[AccountWindow],
+        rain_api: RainSSEClient,
+        history: HistoryStorage,
+        accounts_dir: Optional[Path] = None,
+        launcher: Optional[Launcher] = None,
+        logger_instance: Optional[logging.Logger] = None,
+    ) -> None:
+        self.config_manager = config_manager
         self.yolo_model = yolo_model
         self.paired_accounts = paired_accounts
         self.rain_api = rain_api
-        self.current_account: AccountWindow = None
+        self.history = history
+        self.accounts_dir = accounts_dir or (Path(__file__).resolve().parents[2] / "accounts")
+        self.launcher = launcher or get_launcher()
+        self.logger = logger_instance or logger
+
+        self.current_account: Optional[AccountWindow] = None
         self.rain_now = False
         self._browsers_started = False
-        self._collect_task: asyncio.Task | None = None
-        
-        # Хранилище для синхронизации получения списка вкладок
-        self._account_tabs: dict[str, list] = {}  # profile_name -> список вкладок
-        self._tabs_ready_event: dict[str, asyncio.Event] = {}  # profile_name -> Event для синхронизации
-        
-        # Подключаем обработчики сигналов
-        self.rain_api.rain_start.connect(lambda: self._request_collection("rain_start"))
-        self.current_rain_scrap = -1
-        self.current_user_count = -1
-        self.rain_api.rain_scrap.connect(self._on_rain_scrap)
-        self.rain_api.rain_end.connect(lambda scrap, user_count: asyncio.create_task(self._on_rain_end(scrap, user_count)))
+        self._launched_processes: List[subprocess.Popen] = []
+        self._collect_task: Optional[asyncio.Task[None]] = None
+        self._rain_start_monotonic: Optional[float] = None
+        self._current_rain_id: Optional[int] = None
 
-    def _request_collection(self, trigger: str):
-        if self._collect_task and not self._collect_task.done():
-            self.plogging.info(f"[RainController] Сбор уже выполняется, игнорируем триггер: {trigger}")
+        # Single-ticket dynamic chance tracking per rain
+        self._current_rain_roll: Optional[float] = None
+        self._collection_triggered: bool = False
+        self._last_evaluated_scrap: float = -1.0
+        self._last_evaluated_chance: float = -1.0
+        self._last_eval_monotonic: float = 0.0
+        self._late_upgrade_logged: bool = False
+
+        self.current_rain_scrap: float = -1.0
+        self.current_user_count: int = -1
+
+        self._account_tabs: dict[str, list] = {}
+        self._tabs_ready_event: dict[str, asyncio.Event] = {}
+
+        self.rain_api.rain_start.connect(self._on_rain_start)
+        self.rain_api.rain_now.connect(self._on_rain_now)
+        self.rain_api.rain_ended.connect(
+            lambda event: asyncio.create_task(self._on_rain_ended(event))
+        )
+
+    def _begin_rain_tracking(self, event: RainEvent, initial_status: str = "PENDING") -> int:
+        self.current_rain_scrap = event.scrap
+        self.current_user_count = event.users
+        self.rain_now = True
+        self._rain_start_monotonic = time.monotonic()
+        self._current_rain_roll = random.random()
+        self._collection_triggered = False
+        self._last_evaluated_scrap = -1.0
+        self._last_evaluated_chance = -1.0
+        self._last_eval_monotonic = 0.0
+        self._late_upgrade_logged = False
+
+        rain_id = self.history.record_rain_start(
+            scrap=event.scrap,
+            users=event.users,
+            status=initial_status,
+        )
+        self._current_rain_id = rain_id
+        return rain_id
+
+    def _on_rain_start(self, event: RainEvent) -> None:
+        self._begin_rain_tracking(event, initial_status="PENDING")
+        self._evaluate_ticket(trigger="rain_start")
+
+    def _on_rain_now(self, event: RainEvent) -> None:
+        self.current_rain_scrap = event.scrap
+        self.current_user_count = event.users
+
+        if not self.rain_now:
+            self.logger.info(
+                "Mid-rain fallback tracking started from rain_now (scrap=%.2f, users=%d).",
+                event.scrap,
+                event.users,
+            )
+            self._begin_rain_tracking(event, initial_status="PENDING")
+            self._evaluate_ticket(trigger="rain_now_fallback")
             return
-        self._collect_task = asyncio.create_task(self.humanized_collect_rain(trigger=trigger))
 
-    async def _ensure_browsers_started(self) -> bool:
+        if self._collection_triggered:
+            return
+
+        now = time.monotonic()
+        if event.scrap > self._last_evaluated_scrap or (now - self._last_eval_monotonic) >= 2.0:
+            self._evaluate_ticket(trigger="rain_now_upgrade")
+
+    def _evaluate_ticket(self, trigger: str) -> None:
+        """Evaluate the fixed rain ticket against current scrap/time thresholds."""
+        if (
+            self._collection_triggered
+            or self._current_rain_id is None
+            or self._current_rain_roll is None
+        ):
+            return
+
+        now = time.monotonic()
+        self._last_eval_monotonic = now
+
+        self.config_manager.reload_if_changed()
+        cfg = self.config_manager.current
+        pyautogui.FAILSAFE = cfg.browser.pyautogui_failsafe
+        self.rain_api.update_settings(
+            url=cfg.sse.url,
+            heartbeat_timeout_s=cfg.sse.heartbeat_timeout_s,
+            connect_timeout_s=cfg.sse.connect_timeout_s,
+            reconnect_min_delay_s=cfg.sse.reconnect_min_delay_s,
+            reconnect_max_delay_s=cfg.sse.reconnect_max_delay_s,
+        )
+
+        scrap = self.current_rain_scrap
+        raw_roll = self._current_rain_roll
+        roll_display = round(raw_roll, 4)
+
+        if scrap < cfg.rain.min_scrap:
+            if scrap != self._last_evaluated_scrap or self._last_evaluated_chance != 0.0:
+                msg = f"Below min_scrap ({scrap:.2f} < {cfg.rain.min_scrap:.2f})"
+                self.logger.info("Ticket waiting/skipped (%s): %s", trigger, msg)
+                self.history.update_rain_decision(
+                    self._current_rain_id,
+                    chance=0.0,
+                    roll=roll_display,
+                    status="SKIPPED",
+                    summary=msg,
+                )
+            self._last_evaluated_scrap = scrap
+            self._last_evaluated_chance = 0.0
+            return
+
+        chance = get_chance(scrap, cfg)
+        won = (chance >= 1.0) or (chance > 0.0 and raw_roll < chance)
+
+        if not won:
+            if chance != self._last_evaluated_chance or self._last_evaluated_scrap < 0:
+                msg = f"Skipped by ticket (roll {roll_display:.2f} >= chance {chance:.2f} at {scrap:.2f})"
+                self.logger.info("Ticket check (%s): %s", trigger, msg)
+                self.history.update_rain_decision(
+                    self._current_rain_id,
+                    chance=chance,
+                    roll=roll_display,
+                    status="SKIPPED",
+                    summary=msg,
+                )
+            self._last_evaluated_scrap = scrap
+            self._last_evaluated_chance = chance
+            return
+
+        elapsed = (now - self._rain_start_monotonic) if self._rain_start_monotonic is not None else 0.0
+        remaining = max(0.0, cfg.rain.duration_s - elapsed)
+        if remaining < cfg.rain.min_remaining_to_start_s:
+            if not self._late_upgrade_logged:
+                msg = (
+                    f"Ticket won too late ({remaining:.1f}s left < "
+                    f"{cfg.rain.min_remaining_to_start_s:.1f}s)"
+                )
+                self.logger.warning("%s; skipping launch.", msg)
+                self.history.update_rain_decision(
+                    self._current_rain_id,
+                    chance=chance,
+                    roll=roll_display,
+                    status="SKIPPED",
+                    summary=msg,
+                )
+                self._late_upgrade_logged = True
+            self._last_evaluated_scrap = scrap
+            self._last_evaluated_chance = chance
+            return
+
+        self._collection_triggered = True
+        self._last_evaluated_scrap = scrap
+        self._last_evaluated_chance = chance
+        summary = f"Collecting ({trigger}: roll {roll_display:.2f} < chance {chance:.2f} at {scrap:.2f})"
+        self.logger.info(
+            "Ticket WON (%s): roll %.2f < chance %.2f at scrap %.2f (users=%d); starting collection.",
+            trigger,
+            roll_display,
+            chance,
+            scrap,
+            self.current_user_count,
+        )
+        self.history.update_rain_decision(
+            self._current_rain_id,
+            chance=chance,
+            roll=roll_display,
+            status="PENDING",
+            summary=summary,
+        )
+        self._request_collection(trigger, self._current_rain_id)
+
+    def _request_collection(self, trigger: str, rain_id: int) -> None:
+        if self._collect_task and not self._collect_task.done():
+            self.logger.info(
+                "Collection already in progress; ignoring trigger '%s'.", trigger
+            )
+            return
+        self._collect_task = asyncio.create_task(
+            self.collect_rain(trigger=trigger, rain_id=rain_id)
+        )
+
+    async def _ensure_browsers_started(self, cfg: AppConfig) -> bool:
         if self._browsers_started and self.paired_accounts:
             return True
 
-        accounts_dir = Path(__file__).resolve().parents[2] / "accounts"
-        launcher = get_launcher()
-        shortcuts = list(accounts_dir.glob(launcher.get_shortcut_glob()))
-
+        shortcuts = sorted(self.accounts_dir.glob(self.launcher.get_shortcut_glob()))
         if not shortcuts:
-            self.plogging.error(f"[RainController] В папке аккаунтов не найдено ярлыков: {accounts_dir}")
+            self.logger.error(
+                "No browser shortcuts (%s) found in %s",
+                self.launcher.get_shortcut_glob(),
+                self.accounts_dir,
+            )
             return False
 
-        self.plogging.info(f"[RainController] Запускаем браузеры для сбора рейна. Ярлыков: {len(shortcuts)}")
-        for shortcut in shortcuts:
+        self.logger.info("Launching %d browser profile(s)...", len(shortcuts))
+        for idx, shortcut in enumerate(shortcuts):
             try:
-                launcher.launch(shortcut)
-            except Exception as e:
-                self.plogging.error(f"[RainController] Не удалось запустить ярлык {shortcut.name}: {e}")
-            await asyncio.sleep(2)
+                proc = self.launcher.launch(shortcut)
+                if proc is not None:
+                    self._launched_processes.append(proc)
+            except Exception as exc:
+                self.logger.error("Failed to launch profile %s: %s", shortcut.name, exc)
+            if idx < len(shortcuts) - 1:
+                await random_sleep(*cfg.browser.launch_stagger_s)
 
         self._browsers_started = True
-
         expected_accounts = len(shortcuts)
-        wait_until = time.monotonic() + 60
+        wait_until = time.monotonic() + cfg.browser.connect_timeout_s
+
         while time.monotonic() < wait_until:
             if len(self.paired_accounts) >= expected_accounts:
-                self.plogging.info(f"[RainController] Все браузеры подключены: {len(self.paired_accounts)}/{expected_accounts}")
+                self.logger.info(
+                    "All browser profiles connected (%d/%d).",
+                    len(self.paired_accounts),
+                    expected_accounts,
+                )
                 return True
-            self.plogging.info(f"[RainController] Ожидание подключения браузеров: {len(self.paired_accounts)}/{expected_accounts}")
-            await asyncio.sleep(1)
+            await asyncio.sleep(1.0)
 
         if not self.paired_accounts:
-            self.plogging.error("[RainController] Браузеры не подключились к WebSocket серверу вовремя.")
+            self.logger.error(
+                "No browser profiles connected to WebSocket server within %.1fs.",
+                cfg.browser.connect_timeout_s,
+            )
             return False
 
-        self.plogging.warn(f"[RainController] Подключились не все браузеры: {len(self.paired_accounts)}/{expected_accounts}. Продолжаем с доступными.")
+        self.logger.warning(
+            "Only %d/%d browser profiles connected before timeout; continuing with available profiles.",
+            len(self.paired_accounts),
+            expected_accounts,
+        )
         return True
 
-    async def _shutdown_browsers(self):
-        if not self._browsers_started:
+    async def _shutdown_browsers(self, grace_s: float = 3.0) -> None:
+        if not self._browsers_started and not self.paired_accounts and not self._launched_processes:
             return
 
-        self.plogging.info("[RainController] Выключаем браузеры после цикла рейна.")
+        self.logger.info("Shutting down browsers after rain cycle...")
 
         for account in list(self.paired_accounts):
             try:
                 if account.window and account.window.window:
                     account.window.window.close()
-            except Exception as e:
-                self.plogging.error(f"[RainController] Не удалось закрыть окно {account.extension.profile_name}: {e}")
+            except Exception as exc:
+                self.logger.warning(
+                    "Window close failed for %s: %s", account.extension.profile_name, exc
+                )
 
-        await asyncio.sleep(1)
+        if self._launched_processes:
+            await asyncio.sleep(min(grace_s, 1.5))
+            for proc in list(self._launched_processes):
+                try:
+                    await asyncio.to_thread(self.launcher.terminate, proc, grace_s)
+                except Exception as exc:
+                    self.logger.warning("Process termination error: %s", exc)
+            self._launched_processes.clear()
+        else:
+            await asyncio.sleep(1.0)
+
         self.paired_accounts.clear()
         self.current_account = None
         self._browsers_started = False
 
     async def _get_tabs(self, account: AccountWindow, timeout: float = 5.0) -> list:
-        """
-        Получает список вкладок для аккаунта с синхронизацией через Event
-        """
-        profile_name = account.extension.profile_name
-        
-        # Создаём Event если его ещё нет
+        profile_name = account.extension.profile_name or ""
         if profile_name not in self._tabs_ready_event:
             self._tabs_ready_event[profile_name] = asyncio.Event()
-        
+
         event = self._tabs_ready_event[profile_name]
-        event.clear()  # очищаем событие перед новым запросом
-        
-        # Отправляем запрос на получение списка вкладок
-        self.plogging.debug(f"[RainController] Запрашиваем список вкладок для {profile_name}")
+        event.clear()
+
         await account.extension.get_tabs()
-        
-        # Ждём ответа (вкладки обновятся через callback)
         try:
             await asyncio.wait_for(event.wait(), timeout=timeout)
-            tabs = self._account_tabs.get(profile_name, [])
-            self.plogging.debug(f"[RainController] Получен список вкладок для {profile_name}: {len(tabs)} шт")
-            return tabs
+            return self._account_tabs.get(profile_name, [])
         except asyncio.TimeoutError:
-            self.plogging.warn(f"[RainController] Таймаут при получении списка вкладок для {profile_name}")
+            self.logger.warning("Timed out waiting for tab list for '%s'.", profile_name)
             return []
-    
-    def update_tabs_info(self, profile_name: str, tabs: list):
-        """
-        Callback для обновления информации о вкладках (вызывается из WebSocket сервера)
-        """
+
+    def update_tabs_info(self, profile_name: str, tabs: list) -> None:
+        """Store latest tab list reported by the extension and unblock waiters."""
         self._account_tabs[profile_name] = tabs
-        
-        # Сигнализируем что вкладки получены
         if profile_name in self._tabs_ready_event:
             self._tabs_ready_event[profile_name].set()
-        
-        self.plogging.debug(f"[RainController] Обновлены вкладки для {profile_name}: {len(tabs)} шт")
-    
-    async def _navigate_to_bandit_camp(self, account: AccountWindow):
-        """
-        Открывает bandit.camp и переключается на нужную вкладку
-        """
-        profile_name = account.extension.profile_name
+
+    async def _navigate_to_bandit_camp(self, account: AccountWindow, bandit_url: str) -> None:
+        profile_name = account.extension.profile_name or "unknown"
         try:
-            self.plogging.info(f"[RainController] {profile_name}: открываем bandit.camp")
-            
-            # Получаем текущий список вкладок
             tabs = await self._get_tabs(account, timeout=3.0)
             bandit_tab_id = None
-            
-            # Ищем существующую вкладку bandit.camp
+
             for tab in tabs:
-                if BANDIT_CAMP_URL in tab.get('url', ''):
-                    bandit_tab_id = tab.get('id')
-                    self.plogging.info(f"[RainController] {profile_name}: найдена существующая вкладка bandit.camp (id={bandit_tab_id})")
+                if bandit_url in tab.get("url", ""):
+                    bandit_tab_id = tab.get("id")
                     break
-            
+
             if bandit_tab_id is not None:
-                # Переключаемся на существующую вкладку
-                self.plogging.info(f"[RainController] {profile_name}: переключаемся на bandit.camp (id={bandit_tab_id})")
+                self.logger.info("%s: switching to existing bandit.camp tab (id=%s).", profile_name, bandit_tab_id)
                 await account.extension.switch_tab(bandit_tab_id)
-            else:
-                # Открываем новую вкладку
-                self.plogging.info(f"[RainController] {profile_name}: открываем новую вкладку bandit.camp")
-                await account.extension.open_tab(BANDIT_CAMP_URL)
-                await asyncio.sleep(1)
-                
-                # Получаем обновленный список вкладок и ищем нашу
-                for attempt in range(5):
-                    tabs = await self._get_tabs(account, timeout=3.0)
-                    
-                    for tab in tabs:
-                        if BANDIT_CAMP_URL in tab.get('url', ''):
-                            bandit_tab_id = tab.get('id')
-                            self.plogging.info(f"[RainController] {profile_name}: найдена новая вкладка bandit.camp (id={bandit_tab_id}) попытка {attempt+1}/5")
-                            break
-                    
-                    if bandit_tab_id is not None:
-                        self.plogging.info(f"[RainController] {profile_name}: переключаемся на новую bandit.camp (id={bandit_tab_id})")
-                        await account.extension.switch_tab(bandit_tab_id)
+                return
+
+            self.logger.info("%s: opening new bandit.camp tab...", profile_name)
+            await account.extension.open_tab(bandit_url)
+            await random_sleep(0.80, 1.30)
+
+            for attempt in range(5):
+                tabs = await self._get_tabs(account, timeout=3.0)
+                for tab in tabs:
+                    if bandit_url in tab.get("url", ""):
+                        bandit_tab_id = tab.get("id")
                         break
-                    
-                    if attempt < 4:
-                        await asyncio.sleep(1)
-                
-                if bandit_tab_id is None:
-                    self.plogging.error(f"[RainController] {profile_name}: не удалось найти или открыть bandit.camp")
-        
-        except Exception as e:
-            self.plogging.error(f"[RainController] Ошибка при переключении на bandit.camp для {profile_name}: {e}")
-        
+                if bandit_tab_id is not None:
+                    self.logger.info(
+                        "%s: switching to opened bandit.camp tab (id=%s, attempt %d/5).",
+                        profile_name,
+                        bandit_tab_id,
+                        attempt + 1,
+                    )
+                    await account.extension.switch_tab(bandit_tab_id)
+                    return
+                if attempt < 4:
+                    await random_sleep(0.70, 1.20)
 
-    def _set_current_rain_scrap(self, scrap: float, user_count: int):
-        self.current_rain_scrap = scrap
-        self.current_user_count = user_count
+            self.logger.error("%s: failed to locate or open bandit.camp tab.", profile_name)
+        except Exception as exc:
+            self.logger.error("Error navigating to bandit.camp for %s: %s", profile_name, exc)
 
-    def _on_rain_scrap(self, scrap: float, user_count: int):
-        self._set_current_rain_scrap(scrap, user_count)
-        if not self.rain_now and scrap >= 20:
-            self.plogging.info(
-                f"[RainController] Получен fallback-триггер от rain_scrap (scrap={scrap}, users={user_count}). Запускаем сбор."
-            )
-            self._request_collection("rain_scrap_fallback")
-    
-    def _extract_coords_from_detections(self, detections: dict, target_name: str) -> tuple[int, int] | None:
-        """
-        Извлекает координаты центра объекта из словаря детекций
-        
-        Args:
-            detections: Словарь детекций от detect_objects()
-            target_name: Название объекта для поиска
-            
-        Returns:
-            Кортеж (center_x, center_y) или None если объект не найден
-        """
+    @staticmethod
+    def _extract_coords_from_detections(
+        detections: DetectionMap, target_name: str
+    ) -> Optional[Tuple[int, int]]:
         if target_name not in detections:
             return None
-        
         coords = detections[target_name]
-        # Если несколько координат, берем первую
         if isinstance(coords, list):
             coords = coords[0]
         x, y, width, height = coords
-        center_x = x + width // 2
-        center_y = y + height // 2
-        return (center_x, center_y)
-    
-    def random_mouse_move(self):
-        random_cords = (random.randint(0, 1910), random.randint(0, 1070))
-        human_moveTo(
-            random_cords[0], random_cords[1],
-            speed=Speed.MEDIUM,
-            jitter_range=(25, 25),
-            debug=False
+        return (x + width // 2, y + height // 2)
+
+    def _human_move_sync(
+        self,
+        x: int,
+        y: int,
+        speed: Speed = Speed.MEDIUM,
+        jitter_range: Tuple[int, int] = (3, 3),
+    ) -> None:
+        human_moveTo(x, y, speed=speed, jitter_range=jitter_range, debug=False)
+
+    def _move_cursor_away_sync(self) -> None:
+        """Move cursor to a neutral desktop region away from UI buttons and modals."""
+        try:
+            screen_w, screen_h = pyautogui.size()
+            target_x = random.randint(int(screen_w * 0.66), int(screen_w * 0.90))
+            target_y = random.randint(int(screen_h * 0.18), int(screen_h * 0.82))
+            human_moveTo(target_x, target_y, speed=Speed.FAST, jitter_range=(20, 20), debug=False)
+        except Exception as exc:
+            self.logger.debug("Post-click move-away skipped: %s", exc)
+
+    def _human_click_sync(
+        self,
+        x: int,
+        y: int,
+        speed: Speed = Speed.MEDIUM,
+        jitter_range: Tuple[int, int] = (3, 3),
+        move_away: bool = True,
+    ) -> None:
+        human_moveTo(x, y, speed=speed, jitter_range=jitter_range, debug=False)
+        time.sleep(rand_float(0.08, 0.18))
+        pyautogui.click()
+        if move_away:
+            time.sleep(rand_float(0.06, 0.14))
+            self._move_cursor_away_sync()
+
+    async def random_mouse_move(self) -> None:
+        """Perform a natural randomized cursor movement across the desktop."""
+        try:
+            screen_w, screen_h = await asyncio.to_thread(pyautogui.size)
+            target_x = random.randint(int(screen_w * 0.05), int(screen_w * 0.95))
+            target_y = random.randint(int(screen_h * 0.05), int(screen_h * 0.95))
+            await asyncio.to_thread(
+                self._human_move_sync, target_x, target_y, Speed.MEDIUM, (25, 25)
+            )
+        except Exception as exc:
+            self.logger.debug("Random mouse move skipped: %s", exc)
+
+    async def collect_rain(self, trigger: str = "rain_start", rain_id: Optional[int] = None) -> None:
+        """Execute a full collection cycle for the current rain event."""
+        self.config_manager.reload_if_changed()
+        cfg = self.config_manager.current
+
+        # Keep SSE stream parameters and PyAutoGUI settings synchronized with hot-reloaded config
+        pyautogui.FAILSAFE = cfg.browser.pyautogui_failsafe
+        self.rain_api.update_settings(
+            url=cfg.sse.url,
+            heartbeat_timeout_s=cfg.sse.heartbeat_timeout_s,
+            connect_timeout_s=cfg.sse.connect_timeout_s,
+            reconnect_min_delay_s=cfg.sse.reconnect_min_delay_s,
+            reconnect_max_delay_s=cfg.sse.reconnect_max_delay_s,
         )
 
-    async def humanized_collect_rain(self, trigger: str = "rain_start"):
-        """
-        Обработчик сигнала rain_start - запускает процесс сбора рейна во всех окнах
-        с использованием хуманизированных движений мыши
-        """
-        self.random_mouse_move()
-        await asyncio.sleep(1)
-        self.rain_now = True
-        self.plogging.info(f"[RainController] Триггер сбора: {trigger}. Начинаем humanized_collect_rain.")
-        import random
-        await asyncio.sleep(3)
-        while self.current_rain_scrap < 20:
-            self.plogging.info("[RainController] Ожидание обновления информации о рейне (скрап < 20).")
-            await asyncio.sleep(0.5)
-        
-        rand = random.randrange(1, 100, 1) / 100.0
-        # rand = 0.01  # для тестов всегда проходим шанс, убираем рандом
-        if rand > get_chance(self.current_rain_scrap):
-            self.plogging.info(f"[RainController] Шанс сбора рейна не прошел (рандом {rand:.2f} > шанс {get_chance(self.current_rain_scrap):.2f}). Пропускаем сбор.")
-            return
-        else:
-            self.plogging.info(f"[RainController] Шанс сбора рейна прошел (рандом {rand:.2f} <= шанс {get_chance(self.current_rain_scrap):.2f}). Продолжаем сбор.")
-
-        browsers_ready = await self._ensure_browsers_started()
-        if not browsers_ready or not self.paired_accounts:
-            self.plogging.error("[RainController] Нет доступных аккаунтов после запуска браузеров.")
-            return
-
-        stat_param = load_stats('stats/stats.json')
-        prediction_time = predict_remaining_from_stats(stat_param, 
-                                                      scrap=self.current_rain_scrap,
-                                                      current_users=self.current_user_count)
-        if prediction_time >= 130 and self.current_rain_scrap < 300:
-            
-            sleep_time = random.randint(15, 30)
-            self.plogging.info(f"[RainController] Прогнозируемое время рейна {prediction_time} сек. Перед сбором ждем дополнительно {sleep_time} сек.")
-            await asyncio.sleep(sleep_time)
-
-        # Проходим по всем аккаунтам и пытаемся собрать рейн
-        for account in self.paired_accounts:
-            self.plogging.info(f"[RainController] Обработка аккаунта {account.extension.profile_name}.")
-            self.current_account = account
-            
-            # Фокусируем окно аккаунта
-            await account.window.focus_window()
-            await asyncio.sleep(1)
-            
-            # Переключаемся на bandit.camp (где находится кнопка join_rain)
-            await self._navigate_to_bandit_camp(account)
-            await asyncio.sleep(2)
-            
-            # Ищем join_rain или rain_joined на странице
-            target_coords = None
-            joined_coords = None
-            for attempt in range(5):
-                # Оптимизация: один вызов detect_objects вместо двух find_target
-                detections = await self.yolo_model.detect_objects()
-                
-                # Извлекаем координаты из детекций
-                joined_coords = self._extract_coords_from_detections(detections, "rain_joined")
-                target_coords = self._extract_coords_from_detections(detections, "join_rain")
-                
-                if joined_coords:
-                    self.plogging.info(f"[RainController] Аккаунт {account.extension.profile_name} уже присоединился к рейну.")
-                    account.rain_connected = True
-                    break
-                    
-                if target_coords:
-                    self.plogging.info(f"[RainController] Найден join_rain для {account.extension.profile_name}. Попытка {attempt + 1}/5")
-                    break
-                    
-                await asyncio.sleep(1)
-                self.plogging.info(f"[RainController] Ожидание появления join_rain для {account.extension.profile_name}, попытка {attempt + 1}/5")
-            
-            # Если уже присоединен - переходим к следующему аккаунту
-            if account.rain_connected:
-                continue
-                
-            # Если join_rain не найден - пробуем обновить страницу через расширение
-            if not target_coords:
-                self.plogging.warn(f"[RainController] join_rain не найден для {account.extension.profile_name}. Обновляем страницу.")
-                await account.window.refresh_page()
-                await asyncio.sleep(3)
-                
-                # Повторная попытка найти join_rain
-                detections = await self.yolo_model.detect_objects()
-                target_coords = self._extract_coords_from_detections(detections, "join_rain")
-                if not target_coords:
-                    self.plogging.error(f"[RainController] join_rain не найден даже после обновления для {account.extension.profile_name}.")
-                    continue
-            
-            # Собираем рейн с хуманизацией
-            result = await self._humanized_rain_collect(account, target_coords)
-            if result:
-                self.plogging.info(f"[RainController] Аккаунт {account.extension.profile_name} успешно собрал рейн.")
-            else:
-                self.plogging.error(f"[RainController] Аккаунт {account.extension.profile_name} не смог собрать рейн.")
-        
-        # Валидация: проверяем, что все аккаунты получили рейн
-        await self._validate_rain_collection()
-        
-        self.plogging.info("[RainController] Процесс humanized_collect_rain завершен.")
-        self.random_mouse_move()
-        await asyncio.sleep(2)
-        await self._shutdown_browsers()
-    
-    async def _humanized_rain_collect(self, account: AccountWindow, target_coords: tuple[int, int]) -> bool:
-        """
-        Выполняет сбор рейна с хуманизированным движением мыши
-        
-        Args:
-            account: AccountWindow для которого собираем рейн
-            target_coords: Координаты центра кнопки join_rain (x, y)
-            
-        Returns:
-            True если рейн успешно собран, False иначе
-        """
-        self.plogging.info(f"[_humanized_rain_collect] Начало сбора рейна для {account.extension.profile_name}.")
-        
-        # Проверяем, не присоединен ли уже аккаунт
-        joined = await self._check_rain_joined(account)
-        if joined:
-            self.plogging.info(f"[_humanized_rain_collect] Аккаунт {account.extension.profile_name} уже присоединен.")
-            account.rain_connected = True
-            return True
-        
-        # Выполняем хуманизированный клик по кнопке join_rain
-        x_coord, y_coord = target_coords
-        self.plogging.info(f"[_humanized_rain_collect] Выполняем humanized click по ({x_coord}, {y_coord}) для {account.extension.profile_name}.")
-        
-        try:
-            # Используем хуманизированное движение с случайным jitter и средней скоростью
-            human_moveTo(
-                x_coord, y_coord,
-                speed=Speed.MEDIUM,
-                jitter_range=(3, 3),  # небольшой jitter для естественности
-                debug=False
-            )
-            await asyncio.sleep(0.15)
-            # Клик уже встроен в human_moveTo через hold_button, но мы делаем отдельный клик
-            import pyautogui
-            pyautogui.click()
-            
-        except Exception as e:
-            self.plogging.error(f"[_humanized_rain_collect] Ошибка при клике: {e}")
-            return False
-        
-        await asyncio.sleep(1)
-        
-        # Ждем Cloudflare если появится
-        await self._wait_cloudflare(account)
-        await asyncio.sleep(1)
-        
-        # Проверяем, присоединились ли мы к рейну
-        joined = await self._check_rain_joined(account)
-        
-        if not joined:
-            self.plogging.warn(f"[_humanized_rain_collect] Рейн не подтвержден для {account.extension.profile_name} после первого клика. Пробуем еще раз.")
-            
-            # Обновляем страницу
-            await account.window.refresh_page()
-            await asyncio.sleep(3)
-            
-            # Ищем join_rain снова
-            new_coords = None
-            for i in range(3):
-                detections = await self.yolo_model.detect_objects()
-                new_coords = self._extract_coords_from_detections(detections, "join_rain")
-                rain_joined = self._extract_coords_from_detections(detections, "rain_joined")
-                if new_coords:
-                    self.plogging.info(f"[_humanized_rain_collect] Найден join_rain после обновления (попытка {i+1}/3).")
-                    break
-                if rain_joined:
-                    self.plogging.info(f"[_humanized_rain_collect] Аккаунт {account.extension.profile_name} присоединился к рейну после обновления (rain_joined найден).")
-                    account.rain_connected = True
-                    return True
-                await asyncio.sleep(0.7)
-            
-            if not new_coords:
-                self.plogging.error(f"[_humanized_rain_collect] join_rain не найден после обновления для {account.extension.profile_name}.")
-                return False
-            
-            # Повторный хуманизированный клик
-            x_coord, y_coord = new_coords
-            self.plogging.info(f"[_humanized_rain_collect] Повторный humanized click по ({x_coord}, {y_coord}).")
-            
-            try:
-                human_moveTo(
-                    x_coord, y_coord,
-                    speed=Speed.FAST,  # чуть быстрее при повторной попытке
-                    jitter_range=(12, 5),
-                    debug=False
-                )
-                await asyncio.sleep(0.15)
-                import pyautogui
-                pyautogui.click()
-            except Exception as e:
-                self.plogging.error(f"[_humanized_rain_collect] Ошибка при повторном клике: {e}")
-                return False
-            
-            await asyncio.sleep(1)
-            await self._wait_cloudflare(account)
-            await asyncio.sleep(1)
-            
-            # Финальная проверка
-            joined = await self._check_rain_joined(account)
-            if not joined:
-                self.plogging.error(f"[_humanized_rain_collect] Не удалось собрать рейн для {account.extension.profile_name} даже после повторной попытки.")
-                return False
-            
-        self.plogging.info(f"[_humanized_rain_collect] Рейн успешно собран для {account.extension.profile_name}.")
-        account.rain_connected = True
-        return True
-    
-    async def _check_rain_joined(self, account: AccountWindow) -> bool:
-        """
-        Проверяет, присоединился ли аккаунт к рейну
-        
-        Returns:
-            True если найден rain_joined, False если найден join_rain или ничего не найдено
-        """
-        async def _check_loop():
-            while True:
-                # Оптимизация: один вызов detect_objects вместо двух find_target
-                detections = await self.yolo_model.detect_objects()
-                
-                # Извлекаем координаты из детекций
-                rain_joined = self._extract_coords_from_detections(detections, "rain_joined")
-                join_rain = self._extract_coords_from_detections(detections, "join_rain")
-                
-                if rain_joined:
-                    self.plogging.info(f"[_check_rain_joined] Аккаунт {account.extension.profile_name} успешно присоединился (rain_joined найден).")
-                    return True
-                elif join_rain:
-                    self.plogging.info(f"[_check_rain_joined] Аккаунт {account.extension.profile_name} еще не присоединился (join_rain найден).")
-                    return False
-                else:
-                    self.plogging.info(f"[_check_rain_joined] Нет ни join_rain, ни rain_joined для {account.extension.profile_name}. Ожидание 1 сек.")
-                    await asyncio.sleep(1)
-        
-        try:
-            result = await asyncio.wait_for(_check_loop(), timeout=5)
-            return result
-        except asyncio.TimeoutError:
-            self.plogging.error(f"[_check_rain_joined] Таймаут проверки для {account.extension.profile_name}.")
-            return False
-    
-    async def _wait_cloudflare(self, account: AccountWindow):
-        """
-        Ожидает прохождения Cloudflare проверки и кликает по кнопке подтверждения если нужно
-        """
-        async def _wait_loop():
-            await asyncio.sleep(1)
-            while True:
-                # Оптимизация: один вызов detect_objects вместо двух find_target
-                detections = await self.yolo_model.detect_objects()
-                
-                # Извлекаем координаты из детекций
-                cloudflare_loading = self._extract_coords_from_detections(detections, "cloudflare_loading")
-                confirm_cloudflare = self._extract_coords_from_detections(detections, "confirm_cloudflare")
-                
-                if cloudflare_loading:
-                    self.plogging.info(f"[_wait_cloudflare] Cloudflare загружается для {account.extension.profile_name}. Ожидание 0.7 сек.")
-                    await asyncio.sleep(0.7)
-                    continue
-                elif confirm_cloudflare:
-                    x_coord, y_coord = confirm_cloudflare
-                    self.plogging.info(f"[_wait_cloudflare] Найдена кнопка Cloudflare. Хуманизированный клик по ({x_coord}, {y_coord}).")
-                    
-                    # Хуманизированный клик по кнопке Cloudflare
-                    human_moveTo(
-                        x_coord, y_coord,
-                        speed=Speed.MEDIUM,
-                        jitter_range=(5, 5),
-                        debug=False
+        # Fallback evaluation when collect_rain is invoked directly without _evaluate_ticket
+        if not self._collection_triggered:
+            scrap = self.current_rain_scrap
+            if scrap < cfg.rain.min_scrap:
+                msg = f"Below min_scrap ({scrap:.2f} < {cfg.rain.min_scrap:.2f})"
+                self.logger.info("Skipping rain: %s", msg)
+                if rain_id is not None:
+                    self.history.update_rain_decision(
+                        rain_id, chance=0.0, roll=None, status="SKIPPED", summary=msg
                     )
-                    await asyncio.sleep(0.15)
-                    import pyautogui
-                    pyautogui.click()
-                    await asyncio.sleep(1)
-                    break
-                else:
-                    self.plogging.info(f"[_wait_cloudflare] Cloudflare завершен или не обнаружен для {account.extension.profile_name}.")
-                    break
-        
+                return
+
+            chance = get_chance(scrap, cfg)
+            raw_roll = self._current_rain_roll if self._current_rain_roll is not None else random.random()
+            roll_display = round(raw_roll, 4)
+
+            if chance <= 0.0 or (chance < 1.0 and raw_roll >= chance):
+                msg = f"Skipped by chance (roll {roll_display:.2f} >= chance {chance:.2f})"
+                self.logger.info("Skipping rain: %s", msg)
+                if rain_id is not None:
+                    self.history.update_rain_decision(
+                        rain_id, chance=chance, roll=roll_display, status="SKIPPED", summary=msg
+                    )
+                return
+
+            self._collection_triggered = True
+            if rain_id is not None:
+                self.history.update_rain_decision(
+                    rain_id,
+                    chance=chance,
+                    roll=roll_display,
+                    status="PENDING",
+                    summary=f"Collecting (chance {chance:.2f}, roll {roll_display:.2f})",
+                )
+
         try:
-            await asyncio.wait_for(_wait_loop(), timeout=10)
-            self.plogging.info(f"[_wait_cloudflare] Завершение для {account.extension.profile_name}.")
+            reaction_s = await random_sleep(*cfg.delays.reaction_range_s)
+            self.logger.debug("Reaction pause: %.2fs", reaction_s)
+
+            use_long_delay = random.random() < cfg.delays.long_delay_chance
+            apply_short_page_delay = False
+
+            if use_long_delay:
+                elapsed = (
+                    time.monotonic() - self._rain_start_monotonic
+                    if self._rain_start_monotonic is not None
+                    else 0.0
+                )
+                remaining = max(0.0, cfg.rain.duration_s - elapsed)
+                desired_wait = rand_float(*cfg.delays.long_delay_range_s)
+                # Count elapsed time since rain_start so late-upgraded rains do not double-wait
+                remaining_needed = max(0.0, desired_wait - elapsed)
+                max_safe_wait = max(0.0, remaining - cfg.delays.min_remaining_for_long_delay_s)
+                actual_wait = round(min(remaining_needed, max_safe_wait), 2)
+
+                if actual_wait > 0.0:
+                    self.logger.info(
+                        "Selected pre-launch delay branch: waiting %.2fs before opening browser (remaining ~%.1fs).",
+                        actual_wait,
+                        remaining,
+                    )
+                    await asyncio.sleep(actual_wait)
+                else:
+                    self.logger.info(
+                        "Skipping pre-launch wait (elapsed=%.1fs, remaining=%.1fs).",
+                        elapsed,
+                        remaining,
+                    )
+                await self.random_mouse_move()
+                await random_sleep(0.40, 1.10)
+            else:
+                apply_short_page_delay = True
+                self.logger.info(
+                    "Selected immediate launch branch; short delay (%.2f-%.2fs) will run on opened page.",
+                    cfg.delays.short_page_delay_range_s[0],
+                    cfg.delays.short_page_delay_range_s[1],
+                )
+
+            browsers_ready = await self._ensure_browsers_started(cfg)
+            if not browsers_ready or not self.paired_accounts:
+                err_msg = "No browser accounts connected within timeout"
+                self.logger.error(err_msg)
+                if rain_id is not None:
+                    self.history.update_rain_result(rain_id, status="ERROR", summary=err_msg)
+                return
+
+            confirmed_count = 0
+            error_summaries: List[str] = []
+            accounts_snapshot = list(self.paired_accounts)
+
+            for idx, account in enumerate(accounts_snapshot):
+                profile_name = account.extension.profile_name or f"account_{idx + 1}"
+                self.logger.info("Processing account '%s'...", profile_name)
+                self.current_account = account
+
+                await account.window.focus_window()
+                await random_sleep(0.60, 1.10)
+
+                await self._navigate_to_bandit_camp(account, cfg.browser.bandit_url)
+                await random_sleep(1.20, 2.00)
+
+                if apply_short_page_delay and idx == 0:
+                    page_wait = await random_sleep(*cfg.delays.short_page_delay_range_s)
+                    self.logger.info("Short page delay completed: %.2fs", page_wait)
+                    apply_short_page_delay = False
+
+                success, attempts_used, sessions_used, error_short = await self._collect_for_account(
+                    account, cfg
+                )
+                account.rain_connected = success
+
+                if success:
+                    confirmed_count += 1
+                    self.logger.info(
+                        "Account '%s' confirmed rain join (attempts=%d, sessions=%d).",
+                        profile_name,
+                        attempts_used,
+                        sessions_used,
+                    )
+                else:
+                    err_label = error_short or "Join not confirmed"
+                    error_summaries.append(f"{profile_name}: {err_label}")
+                    self.logger.error(
+                        "Account '%s' failed to join rain: %s (attempts=%d, sessions=%d).",
+                        profile_name,
+                        err_label,
+                        attempts_used,
+                        sessions_used,
+                    )
+
+                if rain_id is not None:
+                    self.history.record_account_attempt(
+                        rain_id=rain_id,
+                        profile_name=profile_name,
+                        status="CONFIRMED" if success else "ERROR",
+                        attempts=attempts_used,
+                        page_sessions=sessions_used,
+                        error_short=error_short,
+                    )
+
+            total_accounts = len(accounts_snapshot)
+            if confirmed_count == total_accounts:
+                final_status = "CONFIRMED"
+                summary = f"Confirmed {confirmed_count}/{total_accounts} account(s)"
+            elif confirmed_count > 0:
+                final_status = "PARTIAL"
+                summary = f"Confirmed {confirmed_count}/{total_accounts}; {'; '.join(error_summaries)}"
+            else:
+                final_status = "ERROR"
+                summary = "; ".join(error_summaries) if error_summaries else "Failed all accounts"
+
+            if rain_id is not None:
+                self.history.update_rain_result(
+                    rain_id,
+                    status=final_status,
+                    summary=summary[:250],
+                    scrap=self.current_rain_scrap,
+                    users=self.current_user_count,
+                )
+
+            await self.random_mouse_move()
+            await random_sleep(*cfg.delays.after_cycle_mouse_delay_range_s)
+        except asyncio.CancelledError:
+            self.logger.info("Collection task cancelled.")
+            if rain_id is not None:
+                self.history.update_rain_result(rain_id, status="ERROR", summary="Collection task cancelled")
+            raise
+        except Exception as exc:
+            self.logger.exception("Unexpected error during rain collection: %s", exc)
+            if rain_id is not None:
+                self.history.update_rain_result(
+                    rain_id, status="ERROR", summary=f"Unexpected error: {exc}"[:250]
+                )
+        finally:
+            await self._shutdown_browsers(cfg.browser.shutdown_grace_s)
+
+    async def _detect_snapshot(self) -> Tuple[DetectionMap, dict[str, float]]:
+        detect_with_conf = getattr(self.yolo_model, "detect_objects_with_confidence", None)
+        if callable(detect_with_conf):
+            return await detect_with_conf()
+        detections = await self.yolo_model.detect_objects()
+        return detections, {}
+
+    async def _confirm_rain_joined_frames(
+        self,
+        profile_name: str,
+        required_frames: int = 2,
+        interval_s: float = 0.35,
+    ) -> bool:
+        """Require consecutive frames showing rain_joined without join_rain."""
+        for idx in range(required_frames):
+            if idx > 0:
+                await asyncio.sleep(interval_s)
+            detections, confs = await self._detect_snapshot()
+            joined_coords = self._extract_coords_from_detections(detections, "rain_joined")
+            join_coords = self._extract_coords_from_detections(detections, "join_rain")
+            if not joined_coords or join_coords:
+                self.logger.debug(
+                    "%s: rain_joined confirmation failed at frame %d/%d (joined=%s, join=%s).",
+                    profile_name,
+                    idx + 1,
+                    required_frames,
+                    bool(joined_coords),
+                    bool(join_coords),
+                )
+                return False
+            self.logger.debug(
+                "%s: confirmed rain_joined frame %d/%d (conf=%.2f).",
+                profile_name,
+                idx + 1,
+                required_frames,
+                confs.get("rain_joined", 0.0),
+            )
+        return True
+
+    async def _find_initial_rain_state(
+        self, account: AccountWindow, cfg: AppConfig
+    ) -> Tuple[Optional[Tuple[int, int]], bool]:
+        """Poll YOLO briefly until either join_rain or confirmed rain_joined is visible."""
+        profile_name = account.extension.profile_name or "unknown"
+        for attempt in range(cfg.retries.page_ready_attempts):
+            detections, _ = await self._detect_snapshot()
+            joined_coords = self._extract_coords_from_detections(detections, "rain_joined")
+            join_coords = self._extract_coords_from_detections(detections, "join_rain")
+
+            if joined_coords and not join_coords:
+                if await self._confirm_rain_joined_frames(profile_name, required_frames=2, interval_s=0.35):
+                    return None, True
+                detections, _ = await self._detect_snapshot()
+                join_coords = self._extract_coords_from_detections(detections, "join_rain")
+
+            if join_coords:
+                # Confirm a second frame shortly after so we click steady rendered coordinates
+                await asyncio.sleep(0.25)
+                detections2, _ = await self._detect_snapshot()
+                confirmed_join = self._extract_coords_from_detections(detections2, "join_rain")
+                if confirmed_join:
+                    self.logger.debug(
+                        "%s: confirmed join_rain (poll %d/%d).",
+                        profile_name,
+                        attempt + 1,
+                        cfg.retries.page_ready_attempts,
+                    )
+                    return confirmed_join, False
+
+            if attempt < cfg.retries.page_ready_attempts - 1:
+                await random_sleep(*cfg.retries.page_ready_poll_s)
+        return None, False
+
+    async def _collect_for_account(
+        self, account: AccountWindow, cfg: AppConfig
+    ) -> Tuple[bool, int, int, Optional[str]]:
+        """Run up to `page_sessions` sessions with `attempts_per_page` click attempts each."""
+        profile_name = account.extension.profile_name or "unknown"
+        total_attempts = 0
+        last_error = "Join not confirmed"
+
+        for session_idx in range(1, cfg.retries.page_sessions + 1):
+            target_coords, already_joined = await self._find_initial_rain_state(account, cfg)
+            if already_joined:
+                return True, total_attempts, session_idx, None
+
+            if target_coords is None:
+                last_error = "join_rain button not found"
+                self.logger.warning(
+                    "%s: %s (session %d/%d).",
+                    profile_name,
+                    last_error,
+                    session_idx,
+                    cfg.retries.page_sessions,
+                )
+                if session_idx < cfg.retries.page_sessions:
+                    wait_s = rand_float(*cfg.retries.after_refresh_wait_s)
+                    await account.window.refresh_page(wait_s=wait_s)
+                    continue
+                return False, total_attempts, session_idx, last_error
+
+            for attempt_idx in range(1, cfg.retries.attempts_per_page + 1):
+                total_attempts += 1
+                speed = Speed.MEDIUM if attempt_idx == 1 else Speed.FAST
+                jitter = (3, 3) if attempt_idx == 1 else (8, 4)
+
+                self.logger.info(
+                    "%s: clicking join_rain at (%d, %d) [session %d/%d, attempt %d/%d].",
+                    profile_name,
+                    target_coords[0],
+                    target_coords[1],
+                    session_idx,
+                    cfg.retries.page_sessions,
+                    attempt_idx,
+                    cfg.retries.attempts_per_page,
+                )
+                try:
+                    await asyncio.to_thread(
+                        self._human_click_sync, target_coords[0], target_coords[1], speed, jitter
+                    )
+                except Exception as exc:
+                    last_error = f"Click error: {exc}"
+                    self.logger.error("%s: %s", profile_name, last_error)
+                    break
+
+                await random_sleep(0.75, 1.15)
+                cf_ok = await self._wait_cloudflare(
+                    account,
+                    timeout_s=cfg.retries.cloudflare_timeout_s,
+                    absent_frames=cfg.retries.cloudflare_absent_frames,
+                )
+                if not cf_ok:
+                    last_error = "Cloudflare modal timed out"
+
+                joined = await self._wait_post_join_result(account, cfg)
+                if joined:
+                    return True, total_attempts, session_idx, None
+
+                last_error = (
+                    "Cloudflare modal timed out"
+                    if not cf_ok
+                    else "Join not confirmed (security check or rejection)"
+                )
+                self.logger.warning(
+                    "%s: %s [session %d/%d, attempt %d/%d].",
+                    profile_name,
+                    last_error,
+                    session_idx,
+                    cfg.retries.page_sessions,
+                    attempt_idx,
+                    cfg.retries.attempts_per_page,
+                )
+
+                if attempt_idx < cfg.retries.attempts_per_page:
+                    await random_sleep(*cfg.retries.between_attempts_delay_s)
+                    if await self._confirm_rain_joined_frames(profile_name, required_frames=2, interval_s=0.35):
+                        return True, total_attempts, session_idx, None
+                    detections, _ = await self._detect_snapshot()
+                    next_coords = self._extract_coords_from_detections(detections, "join_rain")
+                    if next_coords is None:
+                        last_error = "join_rain disappeared before retry"
+                        break
+                    target_coords = next_coords
+
+            if session_idx < cfg.retries.page_sessions:
+                self.logger.info(
+                    "%s: refreshing page for session %d/%d...",
+                    profile_name,
+                    session_idx + 1,
+                    cfg.retries.page_sessions,
+                )
+                wait_s = rand_float(*cfg.retries.after_refresh_wait_s)
+                await account.window.refresh_page(wait_s=wait_s)
+
+        return False, total_attempts, cfg.retries.page_sessions, last_error
+
+    async def _wait_cloudflare(
+        self,
+        account: AccountWindow,
+        timeout_s: float = 10.0,
+        absent_frames: int = 2,
+    ) -> bool:
+        """Wait for the Cloudflare Turnstile security challenge modal to finish."""
+        profile_name = account.extension.profile_name or "unknown"
+
+        async def _wait_loop() -> None:
+            await random_sleep(0.60, 0.95)
+            last_confirm_click = 0.0
+            modal_seen = False
+            absent_streak = 0
+            started = time.monotonic()
+
+            while True:
+                detections, _ = await self._detect_snapshot()
+                cf_loading = self._extract_coords_from_detections(detections, "cloudflare_loading")
+                cf_confirm = self._extract_coords_from_detections(detections, "confirm_cloudflare")
+
+                if cf_confirm:
+                    if not modal_seen:
+                        self.logger.info("%s: Cloudflare challenge modal detected.", profile_name)
+                    modal_seen = True
+                    absent_streak = 0
+                    now = time.monotonic()
+                    if now - last_confirm_click >= 1.5:
+                        self.logger.info(
+                            "%s: clicking confirm_cloudflare at (%d, %d).",
+                            profile_name,
+                            cf_confirm[0],
+                            cf_confirm[1],
+                        )
+                        await asyncio.to_thread(
+                            self._human_click_sync, cf_confirm[0], cf_confirm[1], Speed.MEDIUM, (5, 5)
+                        )
+                        last_confirm_click = time.monotonic()
+                    await random_sleep(0.55, 0.85)
+                    continue
+
+                if cf_loading:
+                    if not modal_seen:
+                        self.logger.info("%s: Cloudflare challenge loading...", profile_name)
+                    modal_seen = True
+                    absent_streak = 0
+                    await random_sleep(0.45, 0.70)
+                    continue
+
+                absent_streak += 1
+                if absent_streak >= absent_frames:
+                    if modal_seen:
+                        self.logger.info(
+                            "%s: Cloudflare modal closed (%.2fs).",
+                            profile_name,
+                            time.monotonic() - started,
+                        )
+                    else:
+                        self.logger.debug("%s: Cloudflare modal not present.", profile_name)
+                    break
+                await random_sleep(0.30, 0.45)
+
+        try:
+            await asyncio.wait_for(_wait_loop(), timeout=timeout_s)
             return True
         except asyncio.TimeoutError:
-            self.plogging.error(f"[_wait_cloudflare] Таймаут для {account.extension.profile_name}.")
+            self.logger.warning("%s: Cloudflare wait timed out after %.1fs.", profile_name, timeout_s)
             return False
-    
-    async def _validate_rain_collection(self):
+
+    async def _wait_post_join_result(
+        self,
+        account: AccountWindow,
+        cfg: AppConfig,
+    ) -> bool:
         """
-        Валидация: проверяет, что все аккаунты получили рейн, и пробует повторно для тех, кто не получил
+        Verify backend join completion using multi-frame consensus.
+
+        While the site's backend check runs, the button renders a spinner that can
+        briefly resemble the dimmed `rain_joined` class on a single frame. Requiring
+        `join_confirm_frames` clean detections without `join_rain` prevents false positives.
         """
-        self.plogging.info("[_validate_rain_collection] Начало валидации сбора рейна.")
-        
-        for account in self.paired_accounts:
-            self.current_account = account
-            await account.window.focus_window()
-            await asyncio.sleep(2)
-            
-            # Проверяем наличие rain_joined
-            detections = await self.yolo_model.detect_objects()
-            rain_joined = self._extract_coords_from_detections(detections, "rain_joined")
-            
-            if rain_joined:
-                self.plogging.info(f"[_validate_rain_collection] Аккаунт {account.extension.profile_name} прошел валидацию (rain_joined найден).")
-                account.rain_connected = True
-                continue
-            
-            # Если не найден - обновляем страницу и проверяем снова
-            self.plogging.warn(f"[_validate_rain_collection] Аккаунт {account.extension.profile_name} не прошел валидацию. Обновляем страницу.")
-            await account.window.refresh_page()
-            await asyncio.sleep(3)
-            
-            # Ищем join_rain или rain_joined
-            for i in range(5):
-                # Оптимизация: один вызов detect_objects вместо двух find_target
-                detections = await self.yolo_model.detect_objects()
-                
-                # Извлекаем координаты из детекций
-                join_rain = self._extract_coords_from_detections(detections, "join_rain")
-                rain_joined = self._extract_coords_from_detections(detections, "rain_joined")
-                
-                if join_rain or rain_joined:
-                    self.plogging.info(f"[_validate_rain_collection] Найдено событие для {account.extension.profile_name}: {'rain_joined' if rain_joined else 'join_rain'} (попытка {i+1}/5).")
-                    break
-                    
-                await asyncio.sleep(1)
-            
-            if rain_joined:
-                self.plogging.info(f"[_validate_rain_collection] Аккаунт {account.extension.profile_name} успешно получил рейн после обновления.")
-                account.rain_connected = True
-                continue
-            elif join_rain:
-                self.plogging.warn(f"[_validate_rain_collection] Аккаунт {account.extension.profile_name} не получил рейн. Повторная попытка сбора.")
-                account.rain_connected = False
-                await self._humanized_rain_collect(account, join_rain)
+        profile_name = account.extension.profile_name or "unknown"
+        if cfg.retries.post_check_initial_delay_s > 0:
+            await asyncio.sleep(cfg.retries.post_check_initial_delay_s)
+
+        deadline = time.monotonic() + cfg.retries.post_check_timeout_s
+        hard_deadline = deadline + min(2.0, cfg.retries.join_confirm_frames * cfg.retries.post_check_poll_interval_s)
+        joined_hits = 0
+        join_btn_hits = 0
+
+        while True:
+            now = time.monotonic()
+            if now >= deadline and (joined_hits == 0 or now >= hard_deadline):
+                break
+
+            detections, confs = await self._detect_snapshot()
+            joined_coords = self._extract_coords_from_detections(detections, "rain_joined")
+            join_coords = self._extract_coords_from_detections(detections, "join_rain")
+            cf_active = bool(
+                self._extract_coords_from_detections(detections, "cloudflare_loading")
+                or self._extract_coords_from_detections(detections, "confirm_cloudflare")
+            )
+
+            if cf_active:
+                joined_hits = 0
+                join_btn_hits = 0
+            elif joined_coords and not join_coords:
+                joined_hits += 1
+                join_btn_hits = 0
+                self.logger.info(
+                    "%s: post-check rain_joined %d/%d (conf=%.2f).",
+                    profile_name,
+                    joined_hits,
+                    cfg.retries.join_confirm_frames,
+                    confs.get("rain_joined", 0.0),
+                )
+                if joined_hits >= cfg.retries.join_confirm_frames:
+                    return True
+            elif join_coords:
+                if joined_hits > 0:
+                    self.logger.info(
+                        "%s: join_rain reappeared after %d transient rain_joined frame(s); resetting.",
+                        profile_name,
+                        joined_hits,
+                    )
+                joined_hits = 0
+                join_btn_hits += 1
+                self.logger.info(
+                    "%s: post-check sees join_rain %d/%d (conf=%.2f).",
+                    profile_name,
+                    join_btn_hits,
+                    cfg.retries.join_fail_frames,
+                    confs.get("join_rain", 0.0),
+                )
+                if join_btn_hits >= cfg.retries.join_fail_frames:
+                    return False
             else:
-                self.plogging.error(f"[_validate_rain_collection] Не найдены объекты для {account.extension.profile_name} даже после обновления.")
-        
-        # Итоговая статистика
-        collected = sum(1 for acc in self.paired_accounts if acc.rain_connected)
-        total = len(self.paired_accounts)
-        self.plogging.info(f"[_validate_rain_collection] Валидация завершена. Собрано рейнов: {collected}/{total}")
-    
-    async def _on_rain_end(self, scrap_count: float, user_count: int):
-        """
-        Обработчик сигнала rain_end - сбрасывает состояние после окончания рейна
-        """
-        self.plogging.info(f"[RainController] Получен сигнал rain_end. Scrap: {scrap_count}, Users: {user_count}")
+                if joined_hits > 0:
+                    self.logger.debug(
+                        "%s: rain_joined streak reset on transitional UI frame.",
+                        profile_name,
+                    )
+                joined_hits = 0
+
+            next_limit = hard_deadline if joined_hits > 0 else deadline
+            remaining = next_limit - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(cfg.retries.post_check_poll_interval_s, remaining))
+
+        return False
+
+    async def _on_rain_ended(self, event: RainEvent) -> None:
+        """Record rain completion metrics and reset per-rain controller state."""
+        self.logger.info(
+            "Rain ended (scrap=%.2f, users=%d).", event.scrap, event.users
+        )
+        if self._current_rain_id is not None:
+            self.history.update_rain_ended(
+                self._current_rain_id,
+                scrap=event.scrap,
+                users=event.users,
+            )
+
         self.rain_now = False
-        self.current_rain_scrap = -1
+        self._collection_triggered = False
+        self._current_rain_roll = None
+        self._last_evaluated_scrap = -1.0
+        self._last_evaluated_chance = -1.0
+        self._last_eval_monotonic = 0.0
+        self._late_upgrade_logged = False
+        self.current_rain_scrap = -1.0
         self.current_user_count = -1
-        await self._shutdown_browsers()
-        # Сбрасываем флаги rain_connected для всех аккаунтов
+        self._rain_start_monotonic = None
+        self._current_rain_id = None
+
+        if self._collect_task is None or self._collect_task.done():
+            grace_s = self.config_manager.current.browser.shutdown_grace_s
+            await self._shutdown_browsers(grace_s)
+
         for account in self.paired_accounts:
             account.rain_connected = False
-            self.plogging.info(f"[RainController] Сброшено состояние для {account.extension.profile_name}.")
-        
-        self.plogging.info("[RainController] Готов к следующему рейну.")

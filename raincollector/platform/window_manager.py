@@ -4,11 +4,13 @@ Cross-platform window management.
 Windows: pygetwindow (Win32 API)
 Linux: xdotool via subprocess
 """
-import sys
-import subprocess
-import asyncio
 from abc import ABC, abstractmethod
+import logging
+import subprocess
+import sys
 from typing import Optional
+
+logger = logging.getLogger("raincollector.platform.window_manager")
 
 
 class PlatformWindow(ABC):
@@ -34,10 +36,10 @@ class PlatformWindow(ABC):
 
     @abstractmethod
     def close(self) -> None: ...
-    
+
     @abstractmethod
-    def send_key(self, key: str) -> None: 
-        """Sends a keystroke directly to the window."""
+    def send_key(self, key: str) -> None:
+        """Send a keystroke directly to the window."""
         ...
 
 
@@ -78,26 +80,26 @@ if sys.platform == "win32":
 
         def close(self) -> None:
             self._win.close()
-            
+
         def send_key(self, key: str) -> None:
             import ctypes
-            WM_KEYDOWN = 0x0100
-            WM_KEYUP = 0x0101
+
+            wm_keydown = 0x0100
+            wm_keyup = 0x0101
 
             vk_codes = {
                 "F5": 0x74,
                 "ENTER": 0x0D,
-                "SPACE": 0x20
+                "SPACE": 0x20,
             }
-            
+
             vk_code = vk_codes.get(key.upper())
             if vk_code:
                 hwnd = self._win._hWnd
-                
-                ctypes.windll.user32.PostMessageW(hwnd, WM_KEYDOWN, vk_code, 0)
-                ctypes.windll.user32.PostMessageW(hwnd, WM_KEYUP, vk_code, 0)
+                ctypes.windll.user32.PostMessageW(hwnd, wm_keydown, vk_code, 0)
+                ctypes.windll.user32.PostMessageW(hwnd, wm_keyup, vk_code, 0)
             else:
-                print(f"[Warning] Key '{key}' not mapped in _Win32PlatformWindow")
+                logger.warning("Key '%s' is not mapped in _Win32PlatformWindow", key)
 
     class Win32WindowManager(WindowManager):
         def get_windows_by_title(self, title: str) -> list[PlatformWindow]:
@@ -110,33 +112,34 @@ if sys.platform == "win32":
 else:
 
     class _XdotoolPlatformWindow(PlatformWindow):
-        """Wrapper around an xdotool window-id."""
+        """Wrapper around an xdotool window ID."""
 
         def __init__(self, window_id: str):
             self._wid = window_id
             self._title_cache: Optional[str] = None
 
-        # --- helpers ---
         def _run(self, *args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
                 ["xdotool", *args],
-                capture_output=True, text=True, check=check,
+                capture_output=True,
+                text=True,
+                check=check,
             )
 
         def _xprop(self, prop: str) -> str:
             """Read a window property via xprop."""
             result = subprocess.run(
                 ["xprop", "-id", self._wid, prop],
-                capture_output=True, text=True,
+                capture_output=True,
+                text=True,
             )
             return result.stdout.strip()
-        
+
         def send_key(self, key: str) -> None:
-            # Отправляет кнопку конкретно в это окно по его ID
+            """Activate the target window and dispatch the keystroke via xdotool."""
             self._run("windowactivate", "--sync", self._wid)
             self._run("key", "--clearmodifiers", key)
 
-        # --- interface ---
         @property
         def title(self) -> str:
             if self._title_cache is None:
@@ -153,14 +156,12 @@ else:
         @property
         def is_minimized(self) -> bool:
             out = self._xprop("WM_STATE")
-            # WM_STATE contains "Iconic" for minimized windows
             return "Iconic" in out or "iconic" in out.lower()
 
         def activate(self) -> None:
             self._run("windowactivate", "--sync", self._wid)
 
         def restore(self) -> None:
-            # If window is minimized, activate will also restore it
             self._run("windowactivate", "--sync", self._wid)
 
         def close(self) -> None:
@@ -170,7 +171,8 @@ else:
         def get_windows_by_title(self, title: str) -> list[PlatformWindow]:
             result = subprocess.run(
                 ["xdotool", "search", "--name", title],
-                capture_output=True, text=True,
+                capture_output=True,
+                text=True,
             )
             if not result.stdout.strip():
                 return []
@@ -185,5 +187,4 @@ def get_window_manager() -> WindowManager:
     """Return the window manager appropriate for the current OS."""
     if sys.platform == "win32":
         return Win32WindowManager()
-    else:
-        return LinuxWindowManager()
+    return LinuxWindowManager()

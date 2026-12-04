@@ -1,7 +1,10 @@
 logs/
+data/
 __pycache__/
 /accounts/*
 !/accounts/example_profile.sh
+config.yaml
 .screens/
 start.bat
 venv/
+.pytest_cache/

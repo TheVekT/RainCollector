@@ -1,86 +1,66 @@
-from typing import Optional, Dict, Any
+"""WebSocket client model representing a connected Chrome extension profile."""
 import json
-from raincollector.utils.plogging import Plogging
+import logging
+from typing import Any, Dict, Optional
+
+default_logger = logging.getLogger("raincollector.ws_client")
 
 
 class Websocket_client:
-    """Класс представляющий подключенного клиента к вебсокет серверу (Chrome расширение)"""
-    
-    def __init__(self, client_id: str, websocket, logger: Plogging):
+    """Represents a connected RainAssistant browser extension instance."""
+
+    def __init__(self, client_id: str, websocket: Any, logger_instance: Optional[logging.Logger] = None) -> None:
         self.client_id = client_id
         self.websocket = websocket
         self.profile_name: Optional[str] = None
         self.is_paired = False
         self.info: Dict[str, Any] = {}
-        self.logger = logger
-    
-    async def send(self, data: Any):
-        """Отправить пакет этому клиенту"""
+        self.logger = logger_instance or default_logger
+
+    async def send(self, data: Any) -> None:
+        """Send a JSON or text payload to this extension client."""
+        label = self.profile_name or self.client_id
         try:
-            # Проверяем состояние соединения
-            if hasattr(self.websocket, 'state'):
+            if hasattr(self.websocket, "state"):
                 from websockets.protocol import State
+
                 if self.websocket.state != State.OPEN:
-                    self.logger.warn(f"[Client {self.profile_name or self.client_id}] ⚠️ WebSocket не открыт (state={self.websocket.state.name}), пропускаем отправку")
+                    self.logger.warning(
+                        "WebSocket for %s is not open (state=%s); skipping send.",
+                        label,
+                        self.websocket.state.name,
+                    )
                     return
-            
-            if isinstance(data, (dict, list)):
-                message = json.dumps(data, ensure_ascii=False)
-            else:
-                message = str(data)
-            
-            self.logger.debug(f"[Client {self.profile_name or self.client_id}] 📤 Отправка: {data}")
+
+            message = json.dumps(data, ensure_ascii=False) if isinstance(data, (dict, list)) else str(data)
+            self.logger.debug("Sending to %s: %s", label, data)
             await self.websocket.send(message)
-            self.logger.debug(f"[Client {self.profile_name or self.client_id}] ✅ Отправлено успешно")
-        except Exception as e:
-            self.logger.error(f"[Client {self.profile_name or self.client_id}] ❌ Ошибка отправки: {e}")
-            # Убрали traceback чтобы не засорять логи при закрытом соединении
-    
-    async def open_tab(self, url: Optional[str] = None):
-        """Открыть новую вкладку в браузере клиента
-        
-        Args:
-            url: URL для открытия (если None - откроется пустая вкладка)
-        """
-        command = {"type": "OPEN_TAB"}
+        except Exception as exc:
+            self.logger.error("Failed sending to %s: %s", label, exc)
+
+    async def open_tab(self, url: Optional[str] = None) -> None:
+        """Open a new browser tab in the client window."""
+        command: Dict[str, Any] = {"type": "OPEN_TAB"}
         if url:
             command["url"] = url
         await self.send(command)
-    
-    async def get_tabs(self):
-        """Получить список всех открытых вкладок клиента"""
-        command = {"type": "GET_TABS"}
-        await self.send(command)
-    
-    async def switch_tab(self, tab_id: int):
-        """Переключиться на вкладку по ID
-        
-        Args:
-            tab_id: ID вкладки для переключения
-        """
-        command = {
-            "type": "SWITCH_TAB",
-            "tabId": tab_id
-        }
-        await self.send(command)
-    
-    async def close_tab(self, tab_id: int):
-        """Закрыть вкладку по ID
-        
-        Args:
-            tab_id: ID вкладки для закрытия
-        """
-        command = {
-            "type": "CLOSE_TAB",
-            "tabId": tab_id
-        }
-        await self.send(command)
-    
-    async def pair_successful(self):
-        """Отправить подтверждение успешного подключения (закроет вкладку профиля)"""
-        command = {"type": "PAIR_SUCCESSFUL"}
-        await self.send(command)
+
+    async def get_tabs(self) -> None:
+        """Request the list of currently open tabs from the extension."""
+        await self.send({"type": "GET_TABS"})
+
+    async def switch_tab(self, tab_id: int) -> None:
+        """Activate a specific browser tab by ID."""
+        await self.send({"type": "SWITCH_TAB", "tabId": tab_id})
+
+    async def close_tab(self, tab_id: int) -> None:
+        """Close a specific browser tab by ID."""
+        await self.send({"type": "CLOSE_TAB", "tabId": tab_id})
+
+    async def pair_successful(self) -> None:
+        """Confirm pairing so the extension closes its temporary profile tab."""
+        await self.send({"type": "PAIR_SUCCESSFUL"})
         self.is_paired = True
-    
-    def __repr__(self):
+
+    def __repr__(self) -> str:
         return f"<Websocket_client id={self.client_id} profile={self.profile_name} paired={self.is_paired}>"

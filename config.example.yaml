@@ -1,0 +1,110 @@
+# RainCollector configuration
+# Edit this file freely (including with nano while RainCollector is running).
+# Changes are hot-reloaded automatically before each rain event.
+
+sse:
+  url: "https://rainbot.duckdns.org/api/v1/rain/stream/"
+  heartbeat_timeout_s: 45.0
+  connect_timeout_s: 10.0
+  reconnect_min_delay_s: 1.0
+  reconnect_max_delay_s: 60.0
+
+rain:
+  min_scrap: 20.0
+  duration_s: 180.0
+  # Do not start a newly upgraded rain if fewer than this many seconds remain
+  min_remaining_to_start_s: 20.0
+  # "local" uses system timezone, or specify an IANA name like "Europe/Kyiv" or "UTC"
+  timezone: "local"
+
+delays:
+  # Natural human reaction pause at the start of a rain cycle (seconds)
+  reaction_range_s: [0.50, 1.50]
+  # Probability of taking the longer pre-launch delay branch instead of opening immediately
+  long_delay_chance: 0.70
+  # Wait before launching browsers when the long delay branch is chosen
+  long_delay_range_s: [10.00, 40.00]
+  # Wait on the opened bandit.camp page when the immediate branch is chosen
+  short_page_delay_range_s: [2.00, 5.00]
+  # Skip/clamp long delay if remaining rain duration is below this threshold
+  min_remaining_for_long_delay_s: 60.0
+  # Small pause after finishing the collection cycle before closing browsers
+  after_cycle_mouse_delay_range_s: [1.50, 2.50]
+
+retries:
+  # Number of join click attempts within a single page load
+  attempts_per_page: 2
+  # Number of page sessions (1 initial open + N-1 F5 refreshes)
+  page_sessions: 2
+  # Max wait for the Cloudflare Turnstile modal to complete
+  cloudflare_timeout_s: 10.0
+  # Consecutive frames without modal before treating Cloudflare as closed
+  cloudflare_absent_frames: 2
+  # Initial settle wait after Cloudflare closes while backend check runs
+  post_check_initial_delay_s: 0.80
+  # Max wait for backend confirmation after modal closes
+  post_check_timeout_s: 5.5
+  post_check_poll_interval_s: 0.55
+  # Require N separate detections of rain_joined (without join_rain) to confirm success
+  join_confirm_frames: 3
+  # Fail fast after N frames clearly showing join_rain again
+  join_fail_frames: 2
+  between_attempts_delay_s: [0.60, 1.40]
+  after_refresh_wait_s: [2.50, 3.50]
+  page_ready_attempts: 5
+  page_ready_poll_s: [0.80, 1.20]
+
+browser:
+  ws_host: "127.0.0.1"
+  ws_port: 42332
+  bandit_url: "https://bandit.camp/"
+  connect_timeout_s: 60.0
+  launch_stagger_s: [1.50, 2.50]
+  shutdown_grace_s: 3.0
+  # Keep false so cursors starting at (0, 0) on X11 or screen corners do not abort clicks
+  pyautogui_failsafe: false
+
+storage:
+  history_db: "data/history.db"
+
+logging:
+  dir: "logs"
+  level: "INFO"
+  max_bytes: 10485760
+  backup_count: 10
+
+# Collection probability schedule by time of day and minimum scrap amount.
+# Time ranges support standard "HH:MM-HH:MM" and "18:00-24:00" intervals.
+chances:
+  "0:00-6:00":
+    20: 0.10
+    50: 0.20
+    100: 0.30
+    200: 0.40
+    400: 0.50
+    600: 0.70
+    1000: 1.00
+  "6:00-12:00":
+    20: 0.25
+    50: 0.30
+    100: 0.40
+    200: 0.45
+    400: 0.60
+    600: 0.80
+    1000: 1.00
+  "12:00-18:00":
+    20: 0.60
+    50: 0.75
+    100: 0.85
+    200: 0.90
+    400: 0.98
+    600: 0.99
+    1000: 1.00
+  "18:00-24:00":
+    20: 0.70
+    50: 0.75
+    100: 0.91
+    200: 0.98
+    400: 0.99
+    600: 1.00
+    1000: 1.00
