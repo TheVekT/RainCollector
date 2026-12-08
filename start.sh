@@ -26,13 +26,23 @@ fi
 export DISPLAY="${DISPLAY:-:0}"
 export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
 
-# Activate virtual environment
-if [ -d "venv" ]; then
-    source venv/bin/activate
-fi
+# Auto-detect and activate virtual environment (venv or .venv)
+PYTHON_BIN=""
+for candidate in "$PWD/venv" "$PWD/.venv"; do
+    if [ -x "$candidate/bin/python3" ]; then
+        source "$candidate/bin/activate"
+        PYTHON_BIN="$candidate/bin/python3"
+        break
+    elif [ -x "$candidate/bin/python" ]; then
+        source "$candidate/bin/activate"
+        PYTHON_BIN="$candidate/bin/python"
+        break
+    fi
+done
+PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 echo "Starting RainCollector..."
 echo "  DISPLAY=$DISPLAY"
-echo "  Python: $(python3 --version)"
+echo "  Python: $("$PYTHON_BIN" --version) ($PYTHON_BIN)"
 
-python3 main.py
+"$PYTHON_BIN" main.py

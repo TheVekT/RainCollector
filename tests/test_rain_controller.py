@@ -363,6 +363,7 @@ def test_linux_launcher_terminate_escalates_sigterm_to_sigkill():
     launcher = LinuxLauncher()
     fake_proc = mock.MagicMock()
     fake_proc.pid = 424242
+    fake_proc.poll.return_value = None
     fake_proc.wait.side_effect = [subprocess.TimeoutExpired("bash", 1.0), None]
 
     with mock.patch.object(os, "killpg", create=True) as mock_killpg:
@@ -371,6 +372,40 @@ def test_linux_launcher_terminate_escalates_sigterm_to_sigkill():
             mock.call(424242, signal.SIGTERM),
             mock.call(424242, getattr(signal, "SIGKILL", signal.SIGTERM)),
         ]
+
+
+def test_linux_launcher_terminate_skips_already_exited_process():
+    launcher = LinuxLauncher()
+    fake_proc = mock.MagicMock()
+    fake_proc.pid = 424242
+    fake_proc.poll.return_value = 0
+
+    with mock.patch.object(os, "killpg", create=True) as mock_killpg:
+        launcher.terminate(fake_proc, grace_s=0.1)
+        mock_killpg.assert_not_called()
+
+
+def test_linux_launcher_terminate_refuses_self_pgid():
+    launcher = LinuxLauncher()
+    fake_proc = mock.MagicMock()
+    fake_proc.pid = 424242
+    fake_proc.poll.return_value = None
+
+    with (
+        mock.patch.object(os, "getpgid", side_effect=lambda pid: 1000, create=True),
+        mock.patch.object(os, "killpg", create=True) as mock_killpg,
+    ):
+        launcher.terminate(fake_proc, grace_s=0.1)
+        mock_killpg.assert_not_called()
+
+
+def test_profile_shortcuts_exclude_example_templates(tmp_path: Path):
+    ctrl, _, _, _ = _setup_controller(tmp_path, chance=1.0, yolo_sequence=[{}])
+    (ctrl.accounts_dir / "example_profile.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    (ctrl.accounts_dir / "example.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+
+    shortcuts = ctrl._get_profile_shortcuts()
+    assert [p.name for p in shortcuts] == ["TestProfile.sh"]
 
 
 def test_transient_rain_joined_spinner_resets_and_retries(tmp_path: Path):

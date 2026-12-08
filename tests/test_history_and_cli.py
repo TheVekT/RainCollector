@@ -48,6 +48,13 @@ def test_history_storage_lifecycle_and_queries(tmp_path: Path):
     errors_only = storage.query_recent_rains(hours=24.0, status="ERROR")
     assert len(errors_only) == 1 and errors_only[0].id == r3
 
+    # Count-based query without time cutoff should include old_id if limit allows
+    all_four = storage.query_recent_rains(hours=None, limit=4)
+    assert [r.id for r in all_four] == [r3, r2, r1, old_id]
+
+    last_two = storage.query_recent_rains(hours=None, limit=2)
+    assert [r.id for r in last_two] == [r3, r2]
+
     attempts = storage.get_account_attempts_for_rains([r1, r3])
     assert attempts[r1][0].profile_name == "TheVekT"
     assert attempts[r3][0].attempts == 4
@@ -57,8 +64,11 @@ def test_history_storage_lifecycle_and_queries(tmp_path: Path):
     assert summary.confirmed == 1
     assert summary.skipped == 1
     assert summary.errors == 1
-    assert summary.total_scrap_collected == 145.0
     assert summary.total_scrap_seen == 370.0
+
+    summary_last_two = storage.get_summary(hours=None, limit=2)
+    assert summary_last_two.total_rains == 2
+    assert summary_last_two.total_scrap_seen == 225.0
 
 
 def test_cli_stats_and_config_commands(tmp_path: Path, capsys):
@@ -76,6 +86,10 @@ chances:
     )
 
     storage = HistoryStorage(db_file)
+    old_ts = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
+    old_id = storage.record_rain_start(scrap=42.0, users=55, status="SKIPPED", started_at=old_ts)
+    storage.update_rain_decision(old_id, chance=0.25, roll=0.80, status="SKIPPED", summary="Older skipped")
+
     rid = storage.record_rain_start(scrap=88.5, users=120)
     storage.update_rain_decision(rid, chance=0.75, roll=0.12, status="CONFIRMED", summary="Confirmed 1/1 account(s)")
 
@@ -90,3 +104,12 @@ chances:
     out_stats = capsys.readouterr().out
     assert "88.50" in out_stats
     assert "CONFIRMED" in out_stats
+    assert "42.00" not in out_stats
+    assert "Scrap Collected" not in out_stats
+
+    rc_last = cli_main(["--config", str(cfg_file), "stats", "-n", "2"])
+    assert rc_last == 0
+    out_last = capsys.readouterr().out
+    assert "88.50" in out_last
+    assert "42.00" in out_last
+    assert "last 2 rain(s)" in out_last

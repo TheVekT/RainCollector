@@ -1,11 +1,21 @@
 #!/bin/bash
-# Convenience SSH CLI wrapper for RainCollector
+# Convenience SSH CLI wrapper for RainCollector (auto-detects venv / .venv)
 set -e
 
 cd "$(dirname "$0")"
 
-if [ -d "venv" ]; then
-    source venv/bin/activate
-fi
+PYTHON_BIN=""
+for candidate in "$PWD/venv" "$PWD/.venv"; do
+    if [ -x "$candidate/bin/python3" ]; then
+        source "$candidate/bin/activate"
+        PYTHON_BIN="$candidate/bin/python3"
+        break
+    elif [ -x "$candidate/bin/python" ]; then
+        source "$candidate/bin/activate"
+        PYTHON_BIN="$candidate/bin/python"
+        break
+    fi
+done
+PYTHON_BIN="${PYTHON_BIN:-python3}"
 
-python3 -m raincollector "$@"
+exec "$PYTHON_BIN" -m raincollector "$@"

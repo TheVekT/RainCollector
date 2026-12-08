@@ -59,13 +59,13 @@ def _load_manager(config_arg: str) -> tuple[Path, ConfigManager]:
 def render_stats(
     console: Console,
     history: HistoryStorage,
-    hours: float,
+    hours: Optional[float],
     status: str,
-    limit: int,
+    limit: Optional[int],
     tz_name: str,
 ) -> None:
     """Render summary metrics and recent rain table to the terminal."""
-    summary = history.get_summary(hours=hours)
+    summary = history.get_summary(hours=hours, limit=limit)
     rains: List[RainEventRecord] = history.query_recent_rains(
         hours=hours,
         status=status,
@@ -73,20 +73,28 @@ def render_stats(
     )
     attempts_map = history.get_account_attempts_for_rains([r.id for r in rains])
 
+    if hours is not None and limit is not None:
+        window_label = f"last {hours:g}h (max {limit})"
+    elif hours is not None:
+        window_label = f"last {hours:g}h"
+    elif limit is not None:
+        window_label = f"last {limit} rain(s)"
+    else:
+        window_label = "all time"
+
     summary_text = (
-        f"[bold]Window:[/bold] last {hours:g}h   "
+        f"[bold]Window:[/bold] {window_label}   "
         f"[bold]Total:[/bold] {summary.total_rains}   "
         f"[bold green]Confirmed:[/bold green] {summary.confirmed}   "
         f"[bold magenta]Partial:[/bold magenta] {summary.partial}   "
         f"[yellow]Skipped:[/yellow] {summary.skipped}   "
         f"[bold red]Errors:[/bold red] {summary.errors}\n"
-        f"[bold]Total Scrap Seen:[/bold] {summary.total_scrap_seen:.2f}   "
-        f"[bold green]Scrap Collected:[/bold green] {summary.total_scrap_collected:.2f}"
+        f"[bold]Total Scrap Seen:[/bold] {summary.total_scrap_seen:.2f}"
     )
     console.print(Panel(summary_text, title="RainCollector Summary", border_style="cyan"))
 
     if not rains:
-        console.print(f"[dim]No rain events recorded in the last {hours:g}h (filter={status}).[/dim]")
+        console.print(f"[dim]No rain events recorded for {window_label} (filter={status}).[/dim]")
         return
 
     table = Table(
@@ -155,12 +163,32 @@ def cmd_stats(args: argparse.Namespace, console: Console) -> int:
         tz_name = "local"
 
     history = HistoryStorage(db_path)
+
+    # Resolve window selection:
+    # - --all: no time cutoff, optional --last/--limit
+    # - --last / -n without --hours: exact last N rains regardless of age
+    # - --hours without --last: last H hours (default limit 200 unless --limit given)
+    # - default (neither flag): last 24h (max 50 rows)
+    count_limit = args.last if args.last is not None else args.limit
+    if args.all:
+        effective_hours = None
+        effective_limit = count_limit
+    elif args.last is not None and args.hours is None:
+        effective_hours = None
+        effective_limit = args.last
+    elif args.hours is not None:
+        effective_hours = args.hours
+        effective_limit = count_limit
+    else:
+        effective_hours = 24.0
+        effective_limit = count_limit if count_limit is not None else 50
+
     render_stats(
         console=console,
         history=history,
-        hours=args.hours,
+        hours=effective_hours,
         status=args.status,
-        limit=args.limit,
+        limit=effective_limit,
         tz_name=tz_name,
     )
     return 0
@@ -244,10 +272,31 @@ def build_parser() -> argparse.ArgumentParser:
         "stats", aliases=["list"], help="Show rain events and stats table"
     )
     stats_parser.add_argument(
-        "--hours", type=float, default=24.0, help="Lookback window in hours (default: 24)"
+        "-H",
+        "--hours",
+        type=float,
+        default=None,
+        help="Lookback window in hours (default: 24 when --last/--all are not set)",
     )
     stats_parser.add_argument(
-        "--limit", type=int, default=50, help="Maximum rows to display (default: 50)"
+        "-n",
+        "--last",
+        "--count",
+        dest="last",
+        type=int,
+        default=None,
+        help="Show the last N rain events regardless of time window (or within --hours)",
+    )
+    stats_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Show all recorded rain events without a time cutoff",
+    )
+    stats_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional maximum number of rows to display",
     )
     stats_parser.add_argument(
         "--status",

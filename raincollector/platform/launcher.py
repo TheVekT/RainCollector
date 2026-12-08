@@ -79,8 +79,31 @@ class LinuxLauncher(Launcher):
         if proc is None:
             return
 
+        if proc.poll() is not None:
+            logger.debug("Launched process pid=%d already exited (rc=%s).", proc.pid, proc.returncode)
+            return
+
         pgid = proc.pid
         try:
+            getpgid = getattr(os, "getpgid", None)
+            if callable(getpgid):
+                target_pgid = getpgid(proc.pid)
+                self_pgid = getpgid(0)
+                if target_pgid == self_pgid:
+                    logger.warning(
+                        "Refusing to killpg pid=%d because it shares our own process group (%d).",
+                        proc.pid,
+                        self_pgid,
+                    )
+                    return
+                pgid = target_pgid
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            logger.debug("getpgid lookup failed for pid=%d: %s", proc.pid, exc)
+
+        try:
+            logger.debug("Sending SIGTERM to process group pgid=%d.", pgid)
             os.killpg(pgid, signal.SIGTERM)
         except ProcessLookupError:
             return
@@ -95,6 +118,7 @@ class LinuxLauncher(Launcher):
             pass
 
         try:
+            logger.debug("Process group pgid=%d did not exit in %.1fs; sending SIGKILL.", pgid, grace_s)
             sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
             os.killpg(pgid, sigkill)
         except ProcessLookupError:

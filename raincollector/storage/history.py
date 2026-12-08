@@ -48,7 +48,6 @@ class HistorySummary:
     errors: int
     pending: int
     total_scrap_seen: float
-    total_scrap_collected: float
 
 
 class HistoryStorage:
@@ -239,18 +238,28 @@ class HistoryStorage:
 
     def query_recent_rains(
         self,
-        hours: float = 24.0,
+        hours: Optional[float] = 24.0,
         status: Optional[str] = None,
-        limit: int = 100,
+        limit: Optional[int] = 100,
     ) -> List[RainEventRecord]:
-        """Return rain events within the last `hours`, ordered newest first."""
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-        params: list[object] = [cutoff]
-        where_clause = "WHERE started_at >= ?"
+        """Return rain events filtered by optional time window, status, and max count, newest first."""
+        conditions: list[str] = []
+        params: list[object] = []
+
+        if hours is not None:
+            cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+            conditions.append("started_at >= ?")
+            params.append(cutoff)
+
         if status and status.upper() != "ALL":
-            where_clause += " AND UPPER(status) = ?"
+            conditions.append("UPPER(status) = ?")
             params.append(status.upper())
-        params.append(int(limit))
+
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        limit_clause = ""
+        if limit is not None:
+            limit_clause = "LIMIT ?"
+            params.append(int(limit))
 
         with self._connect() as conn:
             rows = conn.execute(
@@ -259,7 +268,7 @@ class HistoryStorage:
                 FROM rain_events
                 {where_clause}
                 ORDER BY started_at DESC, id DESC
-                LIMIT ?
+                {limit_clause}
                 """,
                 params,
             ).fetchall()
@@ -311,33 +320,48 @@ class HistoryStorage:
             grouped.setdefault(rec.rain_id, []).append(rec)
         return grouped
 
-    def get_summary(self, hours: float = 24.0) -> HistorySummary:
-        """Compute aggregate statistics over the last `hours`."""
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    def get_summary(
+        self,
+        hours: Optional[float] = 24.0,
+        limit: Optional[int] = None,
+    ) -> HistorySummary:
+        """Compute aggregate statistics over the optional `hours` window and/or last `limit` rains."""
+        conditions: list[str] = []
+        params: list[object] = []
+
+        if hours is not None:
+            cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+            conditions.append("started_at >= ?")
+            params.append(cutoff)
+
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        limit_clause = ""
+        if limit is not None:
+            limit_clause = "LIMIT ?"
+            params.append(int(limit))
+
         with self._connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT status, scrap
                 FROM rain_events
-                WHERE started_at >= ?
+                {where_clause}
+                ORDER BY started_at DESC, id DESC
+                {limit_clause}
                 """,
-                (cutoff,),
+                params,
             ).fetchall()
 
         confirmed = partial = skipped = errors = pending = 0
         scrap_seen = 0.0
-        scrap_collected = 0.0
 
         for row in rows:
             st = str(row["status"]).upper()
-            sc = float(row["scrap"])
-            scrap_seen += sc
+            scrap_seen += float(row["scrap"])
             if st == "CONFIRMED":
                 confirmed += 1
-                scrap_collected += sc
             elif st == "PARTIAL":
                 partial += 1
-                scrap_collected += sc
             elif st == "SKIPPED":
                 skipped += 1
             elif st == "ERROR":
@@ -353,5 +377,4 @@ class HistoryStorage:
             errors=errors,
             pending=pending,
             total_scrap_seen=round(scrap_seen, 2),
-            total_scrap_collected=round(scrap_collected, 2),
         )

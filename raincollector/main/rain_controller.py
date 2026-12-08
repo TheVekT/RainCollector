@@ -231,20 +231,30 @@ class RainController:
             self.collect_rain(trigger=trigger, rain_id=rain_id)
         )
 
+    def _get_profile_shortcuts(self) -> List[Path]:
+        """Return launchable profile shortcuts, excluding example templates."""
+        all_matches = sorted(self.accounts_dir.glob(self.launcher.get_shortcut_glob()))
+        return [
+            p
+            for p in all_matches
+            if not p.stem.lower().startswith("example_") and p.stem.lower() != "example"
+        ]
+
     async def _ensure_browsers_started(self, cfg: AppConfig) -> bool:
         if self._browsers_started and self.paired_accounts:
             return True
 
-        shortcuts = sorted(self.accounts_dir.glob(self.launcher.get_shortcut_glob()))
+        shortcuts = self._get_profile_shortcuts()
         if not shortcuts:
             self.logger.error(
-                "No browser shortcuts (%s) found in %s",
+                "No browser shortcuts (%s) found in %s (template files like example_profile.sh are ignored)",
                 self.launcher.get_shortcut_glob(),
                 self.accounts_dir,
             )
             return False
 
-        self.logger.info("Launching %d browser profile(s)...", len(shortcuts))
+        names = ", ".join(p.name for p in shortcuts)
+        self.logger.info("Launching %d browser profile(s): %s", len(shortcuts), names)
         for idx, shortcut in enumerate(shortcuts):
             try:
                 proc = self.launcher.launch(shortcut)
@@ -287,12 +297,22 @@ class RainController:
         if not self._browsers_started and not self.paired_accounts and not self._launched_processes:
             return
 
-        self.logger.info("Shutting down browsers after rain cycle...")
+        self.logger.info(
+            "Shutting down browsers after rain cycle (paired=%d, tracked_procs=%d)...",
+            len(self.paired_accounts),
+            len(self._launched_processes),
+        )
 
         for account in list(self.paired_accounts):
             try:
                 if account.window and account.window.window:
-                    account.window.window.close()
+                    win_title = account.window.window.title
+                    self.logger.debug(
+                        "Closing window '%s' for profile '%s'.",
+                        win_title,
+                        account.extension.profile_name,
+                    )
+                    await asyncio.to_thread(account.window.window.close)
             except Exception as exc:
                 self.logger.warning(
                     "Window close failed for %s: %s", account.extension.profile_name, exc
@@ -312,6 +332,7 @@ class RainController:
         self.paired_accounts.clear()
         self.current_account = None
         self._browsers_started = False
+        self.logger.info("Browsers shutdown complete.")
 
     async def _get_tabs(self, account: AccountWindow, timeout: float = 5.0) -> list:
         profile_name = account.extension.profile_name or ""

@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import faulthandler
 import logging
 from pathlib import Path
+import signal
+import sys
+import threading
 import traceback
-from typing import List
+from typing import Any, List, Optional, TextIO
 
 from raincollector.api.sse_client import RainSSEClient
 from raincollector.config import ConfigManager
@@ -18,6 +22,35 @@ from raincollector.storage.history import HistoryStorage
 from raincollector.utils.logger import setup_logging
 from raincollector.utils.vision import DetectionModel
 from raincollector.websocket import WebSocketServer
+
+
+def _install_crash_hooks(log_dir: Path, logger: logging.Logger) -> Optional[TextIO]:
+    """Enable native faulthandler and global Python/thread/asyncio exception hooks."""
+    crash_file: Optional[TextIO] = None
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        crash_file = open(log_dir / "crash.log", "a", encoding="utf-8")
+        faulthandler.enable(file=crash_file, all_threads=True)
+    except Exception as exc:
+        logger.warning("Could not enable faulthandler crash log: %s", exc)
+
+    def _sys_excepthook(exc_type: Any, exc_value: Any, exc_tb: Any) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            return
+        logger.critical("Uncaught exception in main thread", exc_info=(exc_type, exc_value, exc_tb))
+
+    def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
+        if issubclass(args.exc_type, SystemExit):
+            return
+        logger.critical(
+            "Uncaught exception in thread '%s'",
+            args.thread.name if args.thread else "unknown",
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    sys.excepthook = _sys_excepthook
+    threading.excepthook = _thread_excepthook
+    return crash_file
 
 
 async def pair_window(
@@ -81,7 +114,10 @@ def handle_client_disconnect(
         acc for acc in paired_accounts if acc.extension.client_id != client.client_id
     ]
     if len(paired_accounts) != before:
-        logger.debug("Removed disconnected client '%s' from paired accounts.", client.profile_name or client.client_id)
+        logger.debug(
+            "Removed disconnected client '%s' from paired accounts.",
+            client.profile_name or client.client_id,
+        )
 
 
 async def run_collector(config_path: str | Path = "config.yaml") -> None:
@@ -93,12 +129,43 @@ async def run_collector(config_path: str | Path = "config.yaml") -> None:
     )
     cfg = config_manager.load()
 
+    log_dir = root_dir / cfg.logging.dir
     logger = setup_logging(
-        log_dir=root_dir / cfg.logging.dir,
+        log_dir=log_dir,
         level=cfg.logging.level,
         max_bytes=cfg.logging.max_bytes,
         backup_count=cfg.logging.backup_count,
     )
+    crash_file = _install_crash_hooks(log_dir, logger)
+
+    loop = asyncio.get_running_loop()
+
+    def _asyncio_exception_handler(_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        exc = context.get("exception")
+        msg = context.get("message", "Unhandled asyncio exception")
+        if exc is not None:
+            logger.error("Asyncio loop error (%s): %s", msg, exc, exc_info=exc)
+        else:
+            logger.error("Asyncio loop error: %s", msg)
+
+    loop.set_exception_handler(_asyncio_exception_handler)
+
+    stop_event = asyncio.Event()
+
+    def _on_signal(sig_name: str) -> None:
+        logger.warning("Received OS signal %s; shutting down RainCollector...", sig_name)
+        stop_event.set()
+
+    for sig_attr in ("SIGTERM", "SIGINT", "SIGHUP"):
+        sig_obj = getattr(signal, sig_attr, None)
+        if sig_obj is None:
+            continue
+        try:
+            loop.add_signal_handler(sig_obj, _on_signal, sig_attr)
+        except (NotImplementedError, RuntimeError):
+            # Windows ProactorEventLoop does not support add_signal_handler
+            pass
+
     logger.info("Starting RainCollector...")
 
     yolo_model = DetectionModel(str(root_dir / "best.pt"), logger_instance=logger)
@@ -143,10 +210,17 @@ async def run_collector(config_path: str | Path = "config.yaml") -> None:
     )
 
     try:
-        await asyncio.Event().wait()
+        await stop_event.wait()
     finally:
+        logger.info("Stopping RainCollector services...")
         await rain_api.stop()
         await server.stop()
+        if crash_file is not None:
+            try:
+                faulthandler.disable()
+                crash_file.close()
+            except Exception:
+                pass
 
 
 def main() -> None:

@@ -167,17 +167,58 @@ else:
         def close(self) -> None:
             self._run("windowclose", self._wid)
 
+    _TERMINAL_CLASSES = (
+        "terminal",
+        "konsole",
+        "xterm",
+        "alacritty",
+        "kitty",
+        "urxvt",
+        "tilix",
+        "terminator",
+        "wezterm",
+    )
+    _BROWSER_CLASSES = (
+        "chrome",
+        "chromium",
+        "google-chrome",
+        "brave",
+        "vivaldi",
+        "firefox",
+    )
+
     class LinuxWindowManager(WindowManager):
-        def get_windows_by_title(self, title: str) -> list[PlatformWindow]:
-            result = subprocess.run(
-                ["xdotool", "search", "--name", title],
-                capture_output=True,
-                text=True,
-            )
+        def _search_wids(self, title: str, only_visible: bool) -> list[str]:
+            cmd = ["xdotool", "search"]
+            if only_visible:
+                cmd.append("--onlyvisible")
+            cmd.extend(["--name", title])
+            result = subprocess.run(cmd, capture_output=True, text=True)
             if not result.stdout.strip():
                 return []
-            wids = result.stdout.strip().split("\n")
-            return [_XdotoolPlatformWindow(wid) for wid in wids if wid]
+            return [wid for wid in result.stdout.strip().split("\n") if wid]
+
+        def get_windows_by_title(self, title: str) -> list[PlatformWindow]:
+            wids = self._search_wids(title, only_visible=True)
+            if not wids:
+                wids = self._search_wids(title, only_visible=False)
+            if not wids:
+                return []
+
+            browser_windows: list[PlatformWindow] = []
+            other_windows: list[PlatformWindow] = []
+            for wid in wids:
+                win = _XdotoolPlatformWindow(wid)
+                wm_class = win._xprop("WM_CLASS").lower()
+                if any(term in wm_class for term in _TERMINAL_CLASSES):
+                    logger.debug("Skipping terminal window wid=%s (WM_CLASS=%s).", wid, wm_class)
+                    continue
+                if any(browser in wm_class for browser in _BROWSER_CLASSES):
+                    browser_windows.append(win)
+                else:
+                    other_windows.append(win)
+
+            return browser_windows + other_windows
 
 
 # ---------------------------------------------------------------------------
